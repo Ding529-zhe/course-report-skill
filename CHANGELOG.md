@@ -2,6 +2,45 @@
 
 本仓库的版本号供人阅读与回滚使用。CC Switch 的更新检测基于内容哈希，与版本号无关。
 
+## 1.3.0 — 2026-12-01
+
+新增**原生 OOXML 报告构建器**（支持 Word 原生多级标题、题注域、`Ctrl+Click` 交叉引用与尾注参考文献），完成封面脱敏、规范全面校准与 `Word COM` 域刷新升级。
+
+**新增原生构建器与示例**
+
+- 新增 `scripts/build_report.py`（纯 Python 3 标准库，可选 Pillow 剥离图片软件元数据）与 `examples/sample-report.json`：
+  - 封面原位替换全部 7 处占位符，保留 5×2 浮动信息表与内嵌方正大黑简体，可选替换校徽
+  - 标题直接挂接模板内置 `heading 1/2/3`（`numId=1` 多级自动编号）并给被引用标题附加独立 `_Ref` 书签（与 `_Toc` 分离，防止更新目录冲坏交叉引用）
+  - 正文分条列表通过 `<w:startOverride val="1"/>` 实现每块独立重启（`1.` → `（1）` → `（a）`）
+  - 图/表/公式/算法题注使用原生 `STYLEREF 1 \s` + 不换行连字符 + `SEQ` 域与隐藏 `_Ref` 书签；图/表/算法统一宋体五号（10.5 pt）加粗居中
+  - 正文行内 `[@fig:]/[@tbl:]/[@alg:]/[@eq:]/[@sec:]` 编译为 `{ REF _Ref... \h \* MERGEFORMAT }`（`sec` 用 `\w \h`），支持 `Ctrl+Click` 跳转与 `F9` 重算
+  - 正文 `[@cite:]`/`[@citesubj:]` 编译为原生 `word/endnotes.xml` 尾注（节末尾 `sectEnd`、阿拉伯数字 `decimal`、清除分隔横线、五号宋体悬挂 2 字符），重复引用自动使用 `{ NOTEREF _Ref... \h }`，3 篇以上连续编号自动通过 `<w:vanish/>` 合并为 `[1-3]`
+  - 三线式算法框采用 2×1 表格（1.5 磅上下与行间线、五号 10.5 pt）+ 每框重启 `1:` 自动行号
+  - 自动固化 `toc 1/2/3` 样式的 1.5 倍行距与小四 12 pt（避免 Word 执行“更新整个目录”后行距/字号回退），并在 `settings.xml` 写入 `<w:updateFields w:val="true"/>`
+
+**模板脱敏与预处理升级**
+
+- `assets/course-report-template.docx`：封面 5×2 浮动信息表中的 5 项个人信息原位替换为 `{{NAME}}`/`{{STUDENT_ID}}`/`{{COLLEGE}}`/`{{MAJOR}}`/`{{GRADE}}` 占位符，并清理 `docProps/core.xml` 历史作者；完整保留浮动表几何、底边线与 22 个撑版空段
+- `scripts/prepare_report.py`：新增 `--name`/`--student-id`/`--college`/`--major`/`--grade` 参数；修正 `unify_captions` 强制覆盖 `caption` 样式的黑体 10 pt 为宋体 10.5 pt 加粗（含域内全部 run）；补齐二级/三级标题段距并固化 `toc 1/2/3` 样式；写入 `updateFields=true` 并修复 `--keepsamples` 误删批注关系的缺陷
+
+**检查器与渲染脚本升级（61 项 → 75 项）**
+
+- `scripts/check_report.py`：
+  - 按 `fldChar` 嵌套栈拼接完整域指令（兼容 Word 保存时拆分中英文 `instrText` 跑道及跨段 `TOC` 域）
+  - 表格边框检查支持回退继承 `styles.xml` 中 `Table Grid` 样式（兼容 Word 省略冗余直设边框），并区分普通数据表与三线算法框
+  - 新增「摘要与关键词」「参考文献与交叉引用」专项核对（摘要 300–500 字、书签完整性、`\h` 开关、`sectEnd`/`decimal`/去横线、≥10 篇且英文 ≥50%、禁写“如上图/如下图”），独立隔离摘要节与正文节抽样
+  - 修正 `numbering.xml` 的 `pPr/ind` 读取路径，补齐全部 7 处封面表内占位符与题注宋体/文本框扫描，补齐一二三级标题 1.5 倍行距校验
+- `scripts/render_check.ps1`：新增 `-UpdateFields` 参数，调用 Word COM 刷新目录与全部故事流域并保存，修正输出错别字
+
+**规范文档全面校准**
+
+- `references/format-spec.md` 与 `references/writing-guide.md`：根据原模板 XML 与 23 条批注同步修正二级/三级标题行距（1.5 倍）、`caption` 与 `endnote text` 样式实值、`numbering.xml` 缩进覆盖关系、`numId=3` 算法行号用途、摘要/参考文献硬性指标与封面 7 占位符说明
+
+**验证**
+
+- 路径 A1（`build_report.py` → `render_check.ps1 -UpdateFields` → `check_report.py`）：Word COM 渲染 11/11 PASS（0 WARN 0 FAIL），XML 自检 75/75 PASS（0 WARN 0 FAIL）
+- 路径 A2（`prepare_report.py` → `render_check.ps1 -UpdateFields` → `check_report.py`）：Word COM 渲染 0 FAIL，XML 自检 68 PASS / 6 WARN（示例内容提醒）/ 0 FAIL
+
 ## 1.2.0 — 2026-11-26
 
 补齐交付前的**元数据与工具残留（反 AI 水印）**自检与写作约束。

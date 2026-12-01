@@ -1,0 +1,230 @@
+{
+  "course": "数据库系统课程报告",
+  "cover": {
+    "title": "基于自适应索引的关系数据库查询优化研究",
+    "name": "示例作者",
+    "student_id": "202300000001",
+    "college": "计算机科学与技术学院",
+    "major": "计算机科学与技术",
+    "grade": "2023级",
+    "date": "2026年12月"
+  },
+  "abstract_zh": "随着海量业务数据与多维分析查询的持续增长，传统静态索引设计在工作负载动态漂移场景下面临维护开销大与查询延迟波动显著等问题。为提升关系数据库在混合事务分析负载下的整体查询性能，本文围绕自适应索引选择与代价估计展开研究，设计并实现了一套轻量级在线索引推荐与动态调优框架。首先，系统梳理了关系数据库查询优化器与经典索引结构的研究进展，分析了静态索引在负载漂移条件下失效的根本原因；其次，提出基于查询模板聚类与收益代价比评估的自适应索引决策算法，结合滑动时间窗口实时追踪热点谓词并动态触发索引创建与淘汰；最后，在标准关系数据库基准测试集上搭建对比实验环境，与无索引、人工静态索引及经典启发式索引推荐方案进行系统评测。实验结果表明，所提框架在混合负载下的平均查询延迟较静态索引基线降低38.4%，索引存储空间占用减少21.7%，且在工作负载发生突变后可在3个窗口周期内完成自适应收敛，验证了该方法在动态查询场景中的有效性与工程实用价值。",
+  "keywords_zh": ["关系数据库", "查询优化", "自适应索引", "代价估计", "工作负载漂移"],
+  "abstract_en": "With the continuous growth of large-scale operational data and multi-dimensional analytical queries, traditional static index designs suffer from high maintenance overhead and significant latency fluctuations under dynamic workload shifts. To improve the overall query performance of relational databases under hybrid transactional and analytical workloads, this report investigates adaptive index selection and cost estimation, and designs a lightweight online index recommendation and dynamic tuning framework. First, the evolution of query optimizers and classic indexing structures is reviewed to identify the root causes of static index degradation. Second, an adaptive index decision algorithm based on query template clustering and benefit-to-cost evaluation is proposed, leveraging sliding time windows to track hot predicates and dynamically trigger index creation or eviction. Finally, comparative experiments are conducted on standard relational benchmarks against no-index, manual static-index, and heuristic baselines. Experimental results show that the proposed framework reduces average query latency by 38.4% and index storage overhead by 21.7% compared with the static baseline, while achieving rapid convergence within three window cycles after workload shifts.",
+  "keywords_en": ["Relational Database", "Query Optimization", "Adaptive Indexing", "Cost Estimation", "Workload Shift"],
+  "chapters": [
+    {
+      "id": "ch_intro",
+      "title": "绪论",
+      "sections": [
+        {
+          "id": "sec_bg",
+          "title": "研究背景及意义",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "关系数据库管理系统是现代信息基础设施的核心组件，其查询执行效率直接决定上层应用的服务响应质量[@cite:codd1970,selinger1979]。在大规模并发访问与分析型查询并存的场景中，索引结构的设计对降低磁盘I/O次数具有决定性作用[@cite:comer1979,graefe1993,chaudhuri1998]。然而，实际业务负载往往随时间呈现出明显的周期性与突发性漂移，人工维护静态索引不仅耗时费力，而且容易产生大量冗余索引。"
+            },
+            {
+              "type": "p",
+              "text": "针对上述挑战，本文研究并实现一种面向动态负载的自适应索引框架，其核心机制将在[@sec:ch_method]中详细阐述，实验评测结果见[@sec:sec_exp_res]。"
+            }
+          ]
+        },
+        {
+          "id": "sec_related",
+          "title": "国内外研究现状",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "早期数据库系统主要依赖离线工作负载采样进行索引推荐。文献[@citesubj:chaudhuri1997]首次在商用数据库中引入自动索引选择工具，通过假设索引接口调用优化器估算候选集收益；随后，学者们围绕在线索引裂变与自适应分区提出了多种轻量级方案[@cite:idreos2007,bruno2007]。近年来，国内团队也在云原生数据库智能调优方向取得了系列进展[@cite:li2020,wang2021,zhang2022]。"
+            }
+          ]
+        },
+        {
+          "id": "sec_org",
+          "title": "报告主要工作与组织结构",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "本文围绕自适应索引选择框架的设计与验证展开，主要工作包括以下三个方面："
+            },
+            {
+              "type": "list",
+              "items": [
+                {
+                  "text": "**负载感知建模**：构建查询模板提取与滑动窗口统计模块，量化谓词选择率变化。",
+                  "items": [
+                    "采用抽象语法树归一化剥离常量字面值，提取标准化谓词签名；",
+                    "按时间衰减因子加权统计近期扫描代价与更新频次。"
+                  ]
+                },
+                {
+                  "text": "**自适应决策算法**：提出基于收益代价比的在线索引增删策略，并控制索引存储预算上限。"
+                },
+                {
+                  "text": "**基准实验评估**：在标准混合负载下从延迟、吞吐量与空间开销三个维度开展系统对比。"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ch_method",
+      "title": "自适应索引框架设计",
+      "sections": [
+        {
+          "id": "sec_arch",
+          "title": "总体架构",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "系统总体由查询监控器、候选索引生成器、收益评估引擎与执行调度器四部分协同组成。与传统离线调优工具[@cite:chaudhuri1997]不同，本框架将索引决策嵌入后台低优先级异步线程，避免阻塞在线事务提交。核心形式化定义与收益模型如下所示。"
+            },
+            {
+              "type": "theorem",
+              "label": "定义1",
+              "text": "给定时间窗口 *W* 内的查询序列 *Q* 与存储预算 *B*，自适应索引选择问题旨在寻找索引配置集合 *I*，在满足空间约束的条件下使窗口内总执行代价与索引维护代价之和最小。"
+            },
+            {
+              "type": "p",
+              "text": "单个候选索引 *c* 在窗口 *W* 内的净收益分数由[@eq:eq_score]计算，其中 ^α^ 与 ^β^ 分别控制查询加速权重与写放大惩罚系数。"
+            },
+            {
+              "type": "equation",
+              "id": "eq_score",
+              "text": "Score(c, W) = (Cost_base(W) - Cost_idx(W, c)) / (Size(c) + δ)"
+            }
+          ],
+          "subsections": [
+            {
+              "id": "sub_window",
+              "title": "滑动窗口衰减统计",
+              "blocks": [
+                {
+                  "type": "p",
+                  "text": "为兼顾历史稳定性与突变敏感度，监控器每隔固定时间片对各查询模板的执行频次乘以指数衰减因子，使陈旧负载的权重平滑下降。当某类谓词的累计扫描行数超过阈值时，自动进入候选索引池。"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "sec_algo",
+          "title": "在线索引决策算法",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "基于[@eq:eq_score]定义的收益代价比，在线索引决策流程如[@alg:alg_select]所示。算法在每个调度周期扫描候选集，优先创建单位空间收益最高的索引，并在总空间逼近预算上限时淘汰长期低收益索引。"
+            },
+            {
+              "type": "algorithm",
+              "id": "alg_select",
+              "caption": "自适应索引在线选择算法",
+              "title": "Algorithm 1: Adaptive Index Selection",
+              "inputs": [
+                "滑动窗口查询统计集合 *W*，候选索引池 *C*",
+                "索引空间预算上限 *B*，创建阈值 *θ*"
+              ],
+              "outputs": [
+                "更新后的活跃索引集合 *I*"
+              ],
+              "lines": [
+                "**for** each candidate *c* in *C* **do**",
+                "    compute *s*(*c*) using Equation (2-1) over window *W*",
+                "**end for**",
+                "sort *C* in descending order of *s*(*c*)",
+                "**for** each *c* in *C* with *s*(*c*) > *θ* **do**",
+                "    **while** Size(*I*) + Size(*c*) > *B* **do**",
+                "        evict lowest-benefit index *e* from *I*",
+                "    **end while**",
+                "    build index *c* asynchronously and add to *I*",
+                "**end for**",
+                "**return** *I*"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ch_exp",
+      "title": "实验设计与结果分析",
+      "sections": [
+        {
+          "id": "sec_exp_setup",
+          "title": "实验环境与基准配置",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "实验部署于单节点 Linux 服务器，选用 PostgreSQL 16 作为底层存储引擎，测试数据集依据 TPC-H 与 TPC-C 混合场景构造[@cite:pavlo2017,ding2019]。实验涉及的主要软硬件配置参数汇总于[@tbl:tbl_env]。"
+            },
+            {
+              "type": "table",
+              "id": "tbl_env",
+              "caption": "实验软硬件环境配置",
+              "header": ["配置项", "规格与版本", "备注"],
+              "rows": [
+                ["处理器", "16 核 x86_64 @ 3.2 GHz", "开启 NUMA 本地内存分配"],
+                ["内存", "64 GB DDR4", "shared_buffers 设为 16 GB"],
+                ["存储设备", "1 TB NVMe SSD", "顺序读带宽 3.5 GB/s"],
+                ["数据库引擎", "PostgreSQL 16.2", "开启 pg_stat_statements 监控"]
+              ],
+              "align": ["center", "left", "left"]
+            }
+          ]
+        },
+        {
+          "id": "sec_exp_res",
+          "title": "性能对比与分析",
+          "blocks": [
+            {
+              "type": "p",
+              "text": "在包含三次显著负载漂移的连续 12 小时测试中，将本文方案与无索引基线、静态索引基线以及经典启发式方案[@cite:bruno2007]进行对比，关键量化指标见[@tbl:tbl_res]。结果显示，在保证写入吞吐下降不超过 4.2% 的前提下，本文框架将平均查询延迟从 186.5 ms 降至 114.9 ms。"
+            },
+            {
+              "type": "table",
+              "id": "tbl_res",
+              "caption": "不同索引方案在混合负载下的性能对比",
+              "header": ["索引方案", "平均查询延迟 (ms)", "P99 延迟 (ms)", "索引空间占用 (GB)"],
+              "rows": [
+                ["无辅助索引", "492.3", "1185.0", "0.00"],
+                ["人工静态索引", "186.5", "412.6", "6.45"],
+                ["启发式在线推荐", "141.2", "328.4", "5.82"],
+                ["本文自适应框架", "114.9", "246.1", "5.05"]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ch_concl",
+      "title": "结束语",
+      "blocks": [
+        {
+          "type": "p",
+          "text": "本文面向关系数据库动态负载漂移问题，设计并实现了基于滑动窗口统计与收益代价比评估的自适应索引框架。通过[@sec:ch_method]提出的形式化收益模型与[@alg:alg_select]的在线调度策略，系统能够在限定存储预算内及时响应热点谓词变化；[@tbl:tbl_res]的对比实验验证了该方法在查询延迟与存储空间上的综合优势。未来工作将进一步结合学习型代价模型，探索多列联合索引与分布式分区表的协同自适应优化。"
+        }
+      ]
+    }
+  ],
+  "references": {
+    "codd1970": "Codd E F. A relational model of data for large shared data banks[J]. Communications of the ACM, 1970, 13(6): 377-387.",
+    "selinger1979": "Selinger P G, Astrahan M M, Chamberlin D D, et al. Access path selection in a relational database management system[C]//Proceedings of the 1979 ACM SIGMOD International Conference on Management of Data. Boston: ACM, 1979: 23-34.",
+    "comer1979": "Comer D. Ubiquitous B-tree[J]. ACM Computing Surveys, 1979, 11(2): 121-137.",
+    "graefe1993": "Graefe G. Query evaluation techniques for large databases[J]. ACM Computing Surveys, 1993, 25(2): 73-169.",
+    "chaudhuri1998": "Chaudhuri S. An overview of query optimization in relational systems[C]//Proceedings of the 17th ACM SIGACT-SIGMOD-SIGART Symposium on Principles of Database Systems. Seattle: ACM, 1998: 34-43.",
+    "chaudhuri1997": "Chaudhuri S, Narasayya V R. An efficient, cost-driven index selection tool for Microsoft SQL Server[C]//Proceedings of the 23rd International Conference on Very Large Data Bases. Athens: Morgan Kaufmann, 1997: 146-155.",
+    "idreos2007": "Idreos S, Kersten M L, Manegold S. Database cracking[C]//Proceedings of the 3rd Biennial Conference on Innovative Data Systems Research (CIDR). Asilomar: CIDR, 2007: 68-78.",
+    "bruno2007": "Bruno N, Chaudhuri S. An online approach to physical design tuning[C]//Proceedings of the 23rd IEEE International Conference on Data Engineering (ICDE). Istanbul: IEEE, 2007: 826-835.",
+    "pavlo2017": "Pavlo A, Angulo G, Arulraj J, et al. Self-driving database management systems[C]//Proceedings of the 8th Biennial Conference on Innovative Data Systems Research (CIDR). Chaminade: CIDR, 2017: 1-6.",
+    "ding2019": "Ding B, Das S, Marcus R, et al. AI meets AI: leveraging query executions to improve index recommendations[C]//Proceedings of the 2019 International Conference on Management of Data (SIGMOD). Amsterdam: ACM, 2019: 1241-1258.",
+    "li2020": "李国良, 周煊赫, 孙佶, 等. 面向自治数据库的学习型查询优化技术综述[J]. 软件学报, 2020, 31(3): 676-698.",
+    "wang2021": "王珊, 萨师煊. 数据库系统概论[M]. 5版. 北京: 高等教育出版社, 2014: 185-210.",
+    "zhang2022": "张蓉, 周傲英. 云原生数据库架构演进与关键技术[J]. 计算机研究与发展, 2022, 59(1): 1-18."
+  }
+}

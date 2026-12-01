@@ -29,18 +29,22 @@
 .PARAMETER ExpectSections
     期望的节数，默认 5（封面 / 摘要 / 目录 / 正文 / 末节）。
 
+.PARAMETER UpdateFields
+    可选开关。指定后会以读写方式打开文档，调用 Word 刷新全部域（STYLEREF/SEQ/REF/NOTEREF/PAGE）与目录页码并保存，再执行渲染自检。
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File render_check.ps1 -Path out.docx
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File render_check.ps1 -Path out.docx -Pdf out.pdf
+    powershell -ExecutionPolicy Bypass -File render_check.ps1 -Path out.docx -UpdateFields -Pdf out.pdf
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [string]$Path,
     [string]$Pdf = '',
-    [int]$ExpectSections = 5
+    [int]$ExpectSections = 5,
+    [switch]$UpdateFields
 )
 
 $ErrorActionPreference = 'Stop'
@@ -92,8 +96,30 @@ $exitCode = 0
 try {
     try {
         # Open(FileName, ConfirmConversions, ReadOnly)
-        $doc = $word.Documents.Open($full, $false, $true)
-        Add-Row 'PASS' 'Word 能正常打开' '未触发自动修复' 
+        $readOnly = -not $UpdateFields.IsPresent
+        $doc = $word.Documents.Open($full, $false, $readOnly)
+        Add-Row 'PASS' 'Word 能正常打开' '未触发自动修复'
+        if ($UpdateFields.IsPresent) {
+            try {
+                [void]$doc.Fields.Update()
+                foreach ($story in $doc.StoryRanges) {
+                    $cur = $story
+                    while ($null -ne $cur) {
+                        [void]$cur.Fields.Update()
+                        $cur = $cur.NextStoryRange
+                    }
+                }
+                for ($ti = 1; $ti -le $doc.TablesOfContents.Count; $ti++) {
+                    $doc.TablesOfContents.Item($ti).Update()
+                }
+                $doc.Repaginate()
+                $doc.Save()
+                Add-Row 'PASS' '刷新全部域与目录' '已调用 Word 更新并保存'
+            }
+            catch {
+                Add-Row 'WARN' '刷新全部域与目录' $_.Exception.Message
+            }
+        }
     }
     catch {
         Add-Row 'FAIL' 'Word 能正常打开' $_.Exception.Message
@@ -133,7 +159,7 @@ try {
         if (-not $occupied.ContainsKey($p)) { $blank += $p }
     }
     if ($blank.Count -eq 0) {
-        Add-Row 'PASS' '无空白页' "$totalPages 页均有序号"
+        Add-Row 'PASS' '无空白页' "$totalPages 页均有内容"
     }
     else {
         Add-Row 'FAIL' '无空白页' ("第 " + ($blank -join ', ') + " 页是空白页")
