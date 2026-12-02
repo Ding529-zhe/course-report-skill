@@ -206,7 +206,12 @@ def add_run(p, text, rPr=None):
 def add_nbhyphen_run(p, rPr=None):
     r = mk('r')
     if rPr is not None:
-        r.append(clone_el(rPr))
+        cp = clone_el(rPr)
+        # 去除 hint="eastAsia"，避免 WPS 在不换行连字符后插入中西文间距（如“图2- 1”）
+        rf = cp.find(q('rFonts'))
+        if rf is not None:
+            rf.attrib.pop(q('hint'), None)
+        r.append(cp)
     r.append(mk('noBreakHyphen'))
     p.append(r)
 
@@ -615,7 +620,12 @@ class CourseReportBuilder:
         if not valid_keys:
             return
         vert = None if as_subject else 'superscript'
-        brk_rPr = make_rPr(east='宋体', ascii_font='Times New Roman', sz=base_sz, vert_align=vert)
+        # 所有引用括号/逗号/连字符/编号均设 hint=None（纯 Times New Roman），
+        # 避免 hint=eastAsia 在 Word/WPS 下触发中西文间距或字高错位
+        brk_rPr = make_rPr(
+            east='宋体', ascii_font='Times New Roman', sz=base_sz,
+            vert_align=vert, hint=None,
+        )
 
         # 注册每个 key 并记录是否首次出现
         resolved = []
@@ -649,10 +659,14 @@ class CourseReportBuilder:
                 bm_id = self.next_bm_id()
                 p.append(mk('bookmarkStart', {'id': bm_id, 'name': info['bm']}))
                 r = mk('r')
+                # 上标态同时显式写 vertAlign=superscript + endnote reference 样式，双保险防回退；
+                # 作主语态（as_subject）不挂上标样式且显式 baseline，彻底杜绝 Word/WPS 刷域或复制时误翻上标
                 rPr = make_rPr(
                     east='宋体', ascii_font='Times New Roman', sz=base_sz,
-                    vert_align='baseline' if as_subject else None,
-                    vanish=hidden, rstyle=en_ref_style,
+                    vert_align='baseline' if as_subject else 'superscript',
+                    vanish=hidden,
+                    rstyle=None if as_subject else en_ref_style,
+                    hint=None,
                 )
                 r.append(rPr)
                 r.append(mk('endnoteReference', {'id': str(info['en_id'])}))
@@ -661,12 +675,12 @@ class CourseReportBuilder:
             else:
                 rPr = make_rPr(
                     east='宋体', ascii_font='Times New Roman', sz=base_sz,
-                    vert_align=vert, vanish=hidden,
+                    vert_align=vert, vanish=hidden, hint=None,
                 )
-                # NOTEREF \h：支持 Ctrl+Click 跳转，字形直接由 rPr 控制（跨 Word/WPS 一致）
+                # NOTEREF \h \* MERGEFORMAT：支持 Ctrl+Click 跳转，按 F9 刷新后仍锁定上标/基线格式
                 add_complex_field(
                     p,
-                    'NOTEREF %s \\h' % info['bm'],
+                    'NOTEREF %s \\h \\* MERGEFORMAT' % info['bm'],
                     str(info['num']),
                     rPr=rPr,
                 )

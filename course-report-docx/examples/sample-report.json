@@ -91,12 +91,12 @@
             },
             {
               "type": "p",
-              "text": "单个候选索引 *c* 在窗口 *W* 内的净收益分数由[@eq:eq_score]计算，其中 ^α^ 与 ^β^ 分别控制查询加速权重与写放大惩罚系数。"
+              "text": "单个候选索引 *c*~*i*~ 在窗口 *W* 内的净收益分数由[@eq:eq_score]计算，其中 *α* 与 *β* 分别控制查询加速权重与写放大惩罚系数，候选集排序与评估的时间复杂度为 *O*(*n*^2^)。"
             },
             {
               "type": "equation",
               "id": "eq_score",
-              "text": "Score(c, W) = (Cost_base(W) - Cost_idx(W, c)) / (Size(c) + δ)"
+              "text": "Score(c, W) = (C_base(W) - C_idx(W, c)) / (Size(c) + δ)"
             }
           ],
           "subsections": [
