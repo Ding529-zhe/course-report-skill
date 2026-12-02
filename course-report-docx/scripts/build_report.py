@@ -1101,6 +1101,7 @@ class CourseReportBuilder:
         tc0.append(tcPr0)
         p0 = mk('p')
         pPr0 = mk('pPr')
+        pPr0.append(mk('keepNext'))
         pPr0.append(mk('spacing', {'line': '360', 'lineRule': 'auto'}))
         pPr0.append(mk('jc', {'val': 'left'}))
         t0_rPr = make_rPr(east='黑体', ascii_font='Calibri', sz=21, bold=True)
