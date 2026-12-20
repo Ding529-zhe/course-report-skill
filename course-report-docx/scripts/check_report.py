@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""课程报告 / 毕业论文 .docx 格式与反水印自检（v1.3）
+"""课程报告 / 毕业论文 .docx 格式、反水印与轻量文风自检（v1.4）
 
 用法:
     python check_report.py 报告.docx
@@ -86,6 +86,36 @@ PROMPT_LEAK_RE = re.compile(r'(【写作提示】|【待补】|\[(?:FIX|EXT|REF)
 MD_SYNTAX_RE = re.compile(r'(\*\*[^*\n]{2,40}\*\*|^\s*#{1,4}\s+\S)', re.M)
 FORBIDDEN_FIG_PHRASE_RE = re.compile(r'(如上图|如下图|见上图|见下图)')
 REF_FIELD_RE = re.compile(r'\b(REF|NOTEREF)\s+([A-Za-z0-9_]+)(.*)')
+
+# 文风与排版轻量自检正则（仅触发 WARN 提示人工复核，绝不设为 FAIL）
+PANGU_L_SPACED_RE = re.compile(r'[\u4e00-\u9fff][ \t]+(?:[A-Za-z]{2,}|\d+)')
+PANGU_R_SPACED_RE = re.compile(r'(?:[A-Za-z]{2,}|\d+)[ \t]+[\u4e00-\u9fff]')
+PANGU_L_TIGHT_RE = re.compile(r'[\u4e00-\u9fff](?:[A-Za-z]{2,}|\d+)')
+PANGU_R_TIGHT_RE = re.compile(r'(?:[A-Za-z]{2,}|\d+)[\u4e00-\u9fff]')
+LEAD_ITEM_PREFIX_RE = re.compile(
+    r'^(?:(?:定义|定理|引理|推论|例)\s*\d+(?:\.\d+)*|（?\d+）?\.?|[a-zA-Z]\.)[ \t]+'
+)
+PAREN_EXPL_RE = re.compile(r'（[^（）]{2,}）|\([^()]{3,}\)')
+NESTED_PAREN_RE = re.compile(r'（[^（）]*（|\([^()]*[\u4e00-\u9fff][^()]*\(')
+ZH_ASCII_PAREN_RE = re.compile(r'\([^()]*[\u4e00-\u9fff][^()]*\)')
+ELLIPSIS_ASCII_RE = re.compile(r'(?<!\.)\.{3}(?!\.)')
+SINGLE_EMDASH_RE = re.compile(r'(?<!—)—(?!—)')
+AI_ZH_CLICHE_RE = re.compile(
+    r'(?:值得注意的是|不可否认的是|综上所述|总而言之|毫不夸张地说|毋庸置疑|显而易见的是'
+    r'|这充分说明了|充分彰显了|彰显了|标志着[^，。；]{0,12}新时代|具有深远意义'
+    r'|底层逻辑|抓手|赋能|完全咬合|严丝合缝|机遇与挑战并存'
+    r'|为下一章奠定了(?:坚实)?基础|本(?:章|节)将首先介绍)'
+)
+AI_EN_STRONG_RE = re.compile(
+    r'\b(?:delve|delves|delving|underscore|underscores|underscoring|tapestry'
+    r'|pivotal|testament|showcase|showcases|showcasing|unparalleled|groundbreaking)\b',
+    re.I,
+)
+AI_EN_SOFT_RE = re.compile(
+    r'\b(?:intricate|foster|fosters|fostering|landscape|paramount'
+    r'|meticulous|meticulously|realm|seamlessly|transformative|revolutionize)\b',
+    re.I,
+)
 
 
 def scan_png_text(data):
@@ -837,8 +867,9 @@ def check(path):
         r.warn('页码与页眉', '页眉居中且带 0.75 磅下框线', '页眉中无文字')
 
     # ------------------------------------------------ 3. 摘要与关键词（独立检查第 2 节）
+    zh_abs_text, en_abs_text = '', ''
     if abstract_ps:
-        zh_abs_text, kw_zh_p, kw_en_p = '', None, None
+        kw_zh_p, kw_en_p = None, None
         in_en = False
         for p in abstract_ps:
             t = ptext(p).strip()
@@ -857,6 +888,8 @@ def check(path):
                 continue
             if not in_en:
                 zh_abs_text += t
+            else:
+                en_abs_text += (' ' if en_abs_text else '') + t
         zh_cn_len = len(re.findall(r'[\u4e00-\u9fff]', zh_abs_text))
         if 300 <= zh_cn_len <= 550:
             r.ok('摘要与关键词', '中文摘要字数（300~500 字）', '实测 %d 汉字' % zh_cn_len)
@@ -1509,14 +1542,121 @@ def check(path):
     else:
         r.ok('元数据与工具残留', '正文不含写作提示/工程标签或 Markdown 残留')
 
-    spaced = len(re.findall(r'[\u4e00-\u9fff] [A-Za-z0-9]|[A-Za-z0-9] [\u4e00-\u9fff]', full_body))
-    tight = len(re.findall(r'[\u4e00-\u9fff][A-Za-z0-9]|[A-Za-z0-9][\u4e00-\u9fff]', full_body))
+    # 收集纯中文散文段（摘要 + 第 4 节非标题/非题注/非图表/非公式顶层段），避免英文摘要、代码表、参考文献干扰
+    zh_prose_texts = []
+    if zh_abs_text.strip():
+        zh_prose_texts.append(zh_abs_text.strip())
+    for p in body_sec_ps:
+        if heading_level(p, styles) is not None:
+            continue
+        if caption_sid is not None and pstyle(p) == caption_sid:
+            continue
+        if is_figure_container(p):
+            continue
+        ins_p = instr_text(p)
+        if any(seq in ins_p for seq in CAPTION_SEQS) or 'SEQ 公式' in ins_p:
+            continue
+        t = LEAD_ITEM_PREFIX_RE.sub('', ptext(p).strip())
+        if len(re.findall(r'[\u4e00-\u9fff]', t)) >= 12:
+            zh_prose_texts.append(t)
+
+    zh_prose_joined = '\n'.join(zh_prose_texts)
+    spaced = len(PANGU_L_SPACED_RE.findall(zh_prose_joined)) + len(PANGU_R_SPACED_RE.findall(zh_prose_joined))
+    tight = len(PANGU_L_TIGHT_RE.findall(zh_prose_joined)) + len(PANGU_R_TIGHT_RE.findall(zh_prose_joined))
     total_mix = spaced + tight
-    if total_mix >= 30 and (spaced / total_mix) >= 0.75:
-        r.warn('元数据与工具残留', '中英文/数字间距自然（无机械盘古之白）',
-               '加空格占比 %.0f%%（%d/%d）' % (100.0 * spaced / total_mix, spaced, total_mix))
+    if (total_mix >= 15 and (spaced / total_mix) >= 0.20) or spaced >= 12:
+        r.warn('元数据与工具残留', '中文正文间距自然（无机械盘古之白）',
+               '中英/数字加空格 %d 处（占 %.0f%%，已排除单字母数学变量）'
+               % (spaced, 100.0 * spaced / max(total_mix, 1)))
     else:
-        r.ok('元数据与工具残留', '中英文/数字间距自然（无机械盘古之白）')
+        r.ok('元数据与工具残留', '中文正文间距自然（无机械盘古之白）',
+             '检出 %d/%d 处' % (spaced, total_mix) if total_mix else '无中英混排样本')
+
+    # ------------------------------------------------ 14. 文风与表达自查（仅作 WARN 人工复核提示，不设 FAIL）
+    # 14.1 句长节奏（防过度去 AI 味导致的电报碎句腔：全文高比例或单段连续碎句）
+    long_prose = [t for t in zh_prose_texts if len(re.findall(r'[\u4e00-\u9fff]', t)) >= 25]
+    sents = [s.strip() for t in long_prose for s in re.split(r'[。！？；]', t) if len(s.strip()) >= 4]
+    telegraph_paras = []
+    for t in long_prose:
+        ps = [s.strip() for s in re.split(r'[。！？；]', t) if len(s.strip()) >= 4]
+        if len(ps) >= 8:
+            sc = sum(1 for s in ps if len(s) <= 18)
+            if sc / len(ps) >= 0.75:
+                telegraph_paras.append('%d/%d句（%s…）' % (sc, len(ps), t[:14]))
+    if len(sents) >= 15:
+        short_cnt = sum(1 for s in sents if len(s) <= 18)
+        short_ratio = short_cnt / len(sents)
+        if short_ratio >= 0.45 or telegraph_paras:
+            reasons = []
+            if short_ratio >= 0.45:
+                reasons.append('全文≤18字短句占比 %.0f%%（%d/%d）' % (100.0 * short_ratio, short_cnt, len(sents)))
+            if telegraph_paras:
+                reasons.append('单段连续碎句 %d 段：%s' % (len(telegraph_paras), '；'.join(telegraph_paras[:2])))
+            r.warn('文风与表达自查', '句长节奏自然（防过度拆句电报腔）',
+                   '；'.join(reasons) + '，建议复核是否过度拆句')
+        else:
+            r.ok('文风与表达自查', '句长节奏自然（防过度拆句电报腔）',
+                 '≤18字短句 %d/%d（%.0f%%）' % (short_cnt, len(sents), 100.0 * short_ratio))
+    else:
+        r.ok('文风与表达自查', '句长节奏自然（防过度拆句电报腔）', '正文样本 %d 句（低于统计门槛）' % len(sents))
+
+    # 14.2 段落括注密度与括号套括号
+    dense_paren_samples, nested_paren_cnt = [], 0
+    for t in zh_prose_texts:
+        if NESTED_PAREN_RE.search(t):
+            nested_paren_cnt += 1
+        if len(t) >= 60:
+            pcnt = len(PAREN_EXPL_RE.findall(t))
+            if pcnt >= 3 and (len(t) / pcnt) < 65:
+                dense_paren_samples.append('%d组/%d字（%s…）' % (pcnt, len(t), t[:14]))
+    if dense_paren_samples or nested_paren_cnt:
+        det = []
+        if dense_paren_samples:
+            det.append('高密括注 %d 段：%s' % (len(dense_paren_samples), '；'.join(dense_paren_samples[:2])))
+        if nested_paren_cnt:
+            det.append('括号套括号 %d 段' % nested_paren_cnt)
+        r.warn('文风与表达自查', '段落括注密度克制（无高密/套娃括号）', '；'.join(det))
+    else:
+        r.ok('文风与表达自查', '段落括注密度克制（无高密/套娃括号）')
+
+    # 14.3 中文正文标点规范（半角三点省略号 / 单根破折号 / 半角括号包裹中文）
+    ellipsis_hits = len(ELLIPSIS_ASCII_RE.findall(zh_prose_joined))
+    emdash_hits = len(SINGLE_EMDASH_RE.findall(zh_prose_joined))
+    ascii_paren_hits = ZH_ASCII_PAREN_RE.findall(zh_prose_joined)
+    punct_issues = []
+    if ellipsis_hits:
+        punct_issues.append('英文三点省略号 ... %d 处（应用 ……）' % ellipsis_hits)
+    if emdash_hits:
+        punct_issues.append('单根破折号 — %d 处（中文应用 ——）' % emdash_hits)
+    if ascii_paren_hits:
+        punct_issues.append('半角括号含中文 %d 处（如 %s）' % (len(ascii_paren_hits), ascii_paren_hits[0][:16]))
+    if punct_issues:
+        r.warn('文风与表达自查', '中文正文标点规范（无 ... / 单破折号 / 半角中文括号）', '；'.join(punct_issues))
+    else:
+        r.ok('文风与表达自查', '中文正文标点规范（无 ... / 单破折号 / 半角中文括号）')
+
+    # 14.4 中文 AI 高频套话抽样（多处扎堆才提示，避免黑名单误杀）
+    zh_cliche_hits = AI_ZH_CLICHE_RE.findall(zh_prose_joined)
+    zh_cliche_uniq = sorted(set(zh_cliche_hits))
+    if len(zh_cliche_uniq) >= 2 or len(zh_cliche_hits) >= 3:
+        r.warn('文风与表达自查', '中文 AI 高频套话抽样（多处扎堆时提醒复核）',
+               '命中 %d 处：%s' % (len(zh_cliche_hits), '、'.join(zh_cliche_uniq[:6])))
+    else:
+        r.ok('文风与表达自查', '中文 AI 高频套话抽样（多处扎堆时提醒复核）',
+             '零扎堆命中' if not zh_cliche_hits else '仅零星 1 处（%s），未达告警阈值' % zh_cliche_uniq[0])
+
+    # 14.5 英文摘要（ABSTRACT）AI 高频词抽样
+    if en_abs_text.strip():
+        en_strong = sorted({m.lower() for m in AI_EN_STRONG_RE.findall(en_abs_text)})
+        en_soft = sorted({m.lower() for m in AI_EN_SOFT_RE.findall(en_abs_text)})
+        en_all = sorted(set(en_strong + en_soft))
+        if en_strong or len(en_all) >= 2:
+            r.warn('文风与表达自查', '英文摘要（ABSTRACT）AI 重灾词抽样',
+                   '检出 %d 个高频词：%s（建议与中文摘要平实对照核查）' % (len(en_all), ', '.join(en_all[:6])))
+        else:
+            r.ok('文风与表达自查', '英文摘要（ABSTRACT）AI 重灾词抽样')
+    else:
+        r.ok('文风与表达自查', '英文摘要（ABSTRACT）AI 重灾词抽样', '未检出英文摘要正文')
 
     return r
 
