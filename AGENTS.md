@@ -21,3 +21,9 @@ powershell -ExecutionPolicy Bypass -File tools/sync-from-workbuddy.ps1
 - 技能目录必须在仓库根目录一级（`course-report-docx/`），不得移入 `skills/` 等子目录
 - 不使用 Git LFS；`.gitattributes` 保持 `* text=auto eol=lf` 加二进制文件标注
 - 本仓库公开，禁止写入内网地址、账号、学号等敏感信息
+
+## 跨会话反馈与缺陷台账
+
+- 根目录 `FEEDBACK.md` 记录日常使用 `course-report-docx` 暴露的脱敏 Bug 与改进需求，不受 `sync-from-workbuddy.ps1` 镜像影响。
+- 在业务会话发现问题时，通过 `python tools/log-feedback.py add ...` 登记（脚本内置学号/路径/密钥脱敏拦截）。
+- 在专门维护本仓库的新会话中，先执行 `python tools/log-feedback.py list` 查看全部 `OPEN` 条目，按 `P0 → P1 → P2` 在技能源目录集中修复并验证，再用 `python tools/log-feedback.py close FB-xxx --version <ver> --note "<说明>"` 归档。

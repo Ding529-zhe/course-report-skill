@@ -3,8 +3,8 @@ name: course-report-docx
 description: 生成符合高校《课程报告》模板规范的 Word 长文档（课程设计报告、毕业论文/毕设报告、结课论文、实验报告）。当用户提到课程报告、课程设计报告、数据库课程设计、毕业论文、毕设、结课论文、实验报告、答辩报告、学校模板排版，或者要求"按模板写一份报告/论文"时使用。即使用户只说"帮我写一份 XX 报告"而没有点名模板，只要产出物是交给学校的 Word 报告，就应该使用本技能来套用页面、字体、标题编号、图表题注、页码与页眉规范，而不是用通用排版。技能内含完整格式规范、章节骨架与写作要求、以及可直接复用的 .docx 模板文件。
 agent_created: true
 metadata:
-  version: "1.4.0"
-  updated: "2026-12-20"
+  version: "1.5.0"
+  updated: "2026-12-23"
 ---
 
 # 课程报告 / 毕业论文 Word 文档
@@ -49,7 +49,8 @@ python scripts/build_report.py report.json --out 输出.docx
 
 `build_report.py` 以 `assets/course-report-template.docx` 为底稿，只依赖 Python 3 标准库（装有 Pillow 时自动剥离图片软件元数据），直接生成全部 Word 底层原生物件：
 
-- **封面**：原位跨 run 替换全部 7 处占位符（`title`、`date`、`name`、`student_id`、`college`、`major`、`grade`），完整保留 5×2 浮动信息表、单元格底边线与内嵌方正大黑简体；可选 `logo_path` 替换校徽
+- **封面**：原位跨 run 替换全部 7 处占位符（`title`、`date`、`name`、`student_id`、`college`、`major`、`grade`），完整保留 5×2 浮动信息表、单元格底边线与内嵌方正大黑简体；可选 `logo_path` 替换校徽；多人小组总稿长学号自动微调字号与值列宽（同时保持水平居中），也支持显式指定 `cover.student_id_pt` 与 `cover.table_value_col_cm`
+- **灵活分节模式**：默认 `mode: "full"`（5 节完整版）；当 `abstract_en` 与 `keywords_en` 均为空时自动跳过英文摘要页；支持 `mode: "light"`（2 节：封面 + 正文从第 1 页起，适合轻量课程报告或个人分工报告）及细粒度开关 `include_abstract`、`include_toc`、`include_references` 自由组合 2/3/4/5 节
 - **标题多级联动**：套用模板内置 `heading 1/2/3`（挂接 `numId=1`，`第%1章` / `%1.%2` / `%1.%2.%3`），自动在导航窗格联动，并给被引用的标题附加独立 `_Ref` 书签（与 `_Toc` 分离，防止更新目录冲坏交叉引用）
 - **重启多级分条列表**：每个 `list` / `numbered_list` 块动态分配独立 `<w:num>` + `<w:startOverride val="1"/>`，支持 `1.` → `（1）` → `（a）` 三级不串号
 - **原生自动目录**：生成 `TOC \o "1-3" \h \z \u` 域及 `HYPERLINK` + `PAGEREF` 缓存条目
@@ -64,7 +65,7 @@ python scripts/build_report.py report.json --out 输出.docx
   - `[@cite:k1]` → 首次插原生 `endnoteReference` 并套 `_Ref` 书签，重复引用自动输出 `{ NOTEREF _Ref... \h }`（支持 `Ctrl+Click` 跳转）
   - `[@cite:k1,k2]` → `[1,2]`；`[@cite:k1,k2,k3]`（3 篇及以上连续编号）→ `[1-3]`（中间尾注通过 `<w:vanish/>` 隐藏，正文仍保留完整尾注锚点）
   - `[@citesubj:k1]` → 作主语引用（如“文献`[@citesubj:k1]`提出……”），保持基线平齐不上标
-- **行内排版**：同时支持 `**粗体**`、`*斜体*`、`^上标^`、`~下标~`
+- **行内排版**：支持 `**粗体**`、`*斜体*`、`^上标^`、`~短变量下标~`、无歧义显式上下标 `^{...}` / `_{...}` 与字面转义 `\~` / `\^`；收窄 `~` 规则避免误吞 `F01~F20`、`5.64~5.84` 等范围写法（中文数值范围仍推荐优先写全角 `～`）
 - **三线式算法框**：2×1 表格（上下与行间 1.5 磅、无竖线、五号 10.5 pt 代码）+ 每框重启 `1:` 自动行号
 - **自动更新域与反水印**：写入 `<w:updateFields w:val="true"/>`，清除模板批注/修订与 WPS 工具属性
 
@@ -96,7 +97,7 @@ python scripts/prepare_report.py assets/course-report-template.docx 输出.docx 
 
 1. **正文**：宋体小四（12 pt）、1.5 倍行距、两端对齐、首行缩进 2 字符
 2. **题注**：图题注在图**下方**、表题注在表**上方**、算法题注在算法框**上方**；统一为**宋体**五号（10.5 pt）+ **加粗** + **居中** + **不缩进**
-3. **分节**：5 节结构（封面、摘要、目录、正文与参考文献、末节承载 `sectEnd` 尾注/可选致谢），每章与参考文献均段前分页
+3. **分节**：默认 5 节结构（封面、摘要、目录、正文与参考文献、末节承载 `sectEnd` 尾注/可选致谢），每章与参考文献均段前分页；轻量课程报告或个人分报告可设 `"mode": "light"` 生成 2 节（封面 + 正文）或用 `include_*` 开关按需增减节
 
 ### 第 5 步：交付前自检
 
@@ -121,10 +122,10 @@ powershell -ExecutionPolicy Bypass -File scripts/render_check.ps1 -Path 输出.d
 **② XML 级自检（必做，秒级）**
 
 ```bash
-python scripts/check_report.py 输出.docx
+python scripts/check_report.py 输出.docx [--mode auto|full|light]
 ```
 
-逐项核对 14 组检查（共 80 项）：文件部件、页面与分节、页码与页眉、摘要与关键词、正文格式（严格区分摘要节与正文节）、标题（含 1.5 倍行距与缩进）、多级列表（检查 `lvl/pPr/ind` 实值）、目录、题注（含宋体字体与文本框检查）、表格与域（区分普通数据表 0.5 磅 6 边与三线算法表）、参考文献与交叉引用（书签存在性、`\h` 跳转开关、尾注 `sectEnd`/`decimal`/去横线/≥10篇/英文≥50%/悬挂缩进、禁词“如上图/如下图”）、结构完整性、残留清理（含封面表内全部 7 处占位符）、元数据与工具残留（含正文盘古之白检测），以及**文风与表达自查**（电报碎句比例、高密/套娃括注、中文正文标点混用、中文 AI 高频套话与英文摘要重灾词——均仅作 `WARN` 提示供人工复核，不设 `FAIL`）。**退出码 0 = 无 FAIL；FAIL 必须修掉再交付**。
+逐项核对 14 组检查（共 81 项，自动适配 2/3/4/5 节版式且始终排除封面节误采样）：文件部件、页面与分节、页码与页眉、摘要与关键词、正文格式（严格区分摘要节与正文节）、标题（含 1.5 倍行距与缩进）、多级列表（检查 `lvl/pPr/ind` 实值）、目录、题注（含宋体字体与文本框检查）、表格与域（区分普通数据表 0.5 磅 6 边与三线算法表）、参考文献与交叉引用（书签存在性、`\h` 跳转开关、尾注 `sectEnd`/`decimal`/去横线/≥10篇/英文≥50%/悬挂缩进、禁词“如上图/如下图”）、结构完整性、残留清理（含封面表内全部 7 处占位符）、元数据与工具残留（含正文盘古之白与疑似误触发异常下标检测），以及**文风与表达自查**（电报碎句比例、高密/套娃括注、中文正文标点混用、中文 AI 高频套话与英文摘要重灾词——均仅作 `WARN` 提示供人工复核，不设 `FAIL`）。**退出码 0 = 无 FAIL；FAIL 必须修掉再交付**。
 
 **③ 人工确认**
 
@@ -206,5 +207,5 @@ python scripts/check_report.py 输出.docx
 - `examples/sample-report.json` —— 演示 `build_report.py` 完整语法的通用示例配置
 - `scripts/build_report.py` —— JSON → 原生 OOXML 课程报告构建器（首选）
 - `scripts/prepare_report.py` —— 模板预处理脚本（手改模式）
-- `scripts/check_report.py` —— XML 级 14 组（80 项）格式、引用、反水印与轻量文风自检
+- `scripts/check_report.py` —— XML 级 14 组（81 项）格式、引用、反水印与轻量文风自检（支持 `--mode auto|full|light`）
 - `scripts/render_check.ps1` —— Word COM 渲染实测与 `-UpdateFields` 域刷新脚本

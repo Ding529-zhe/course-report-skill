@@ -78,13 +78,21 @@ RPR_ORDER = ['rStyle', 'rFonts', 'b', 'bCs', 'i', 'iCs', 'caps', 'smallCaps',
              'eastAsianLayout', 'specVanish', 'oMath',
              'ins', 'del', 'moveFrom', 'moveTo', 'rPrChange']
 
-# 行内语法正则：[@fig:id] [@tbl:id] [@alg:id] [@eq:id] [@sec:id] [@cite:a,b] [@citesubj:a] **bold** *italic* ^sup^ ~sub~
+# 行内语法正则：
+# - 交叉引用/尾注：[@fig:id] [@tbl:id] [@alg:id] [@eq:id] [@sec:id] [@cite:a,b] [@citesubj:a]
+# - 显式转义：\~ \^（输出字面 ~ / ^）
+# - 粗体/斜体：**bold** *italic*
+# - 显式上下标：^{sup} _{sub}（无歧义，支持复杂下标或数字后下标）
+# - 简写上下标：^sup^ 与收窄后的短变量下标 ~sub~（前置 (?<![0-9.]) 防止误吞 5.64~5.84 / F01~F20 等范围波浪号）
 INLINE_TOKEN_RE = re.compile(
     r'(\[@(?:fig|tbl|alg|eq|sec|cite|citesubj):[^\]]+\]'
+    r'|\\[~^]'
     r'|\*\*[^*\n]+?\*\*'
     r'|\*[^*\n]+?\*'
-    r'|\^[^\^\n]+?\^'
-    r'|~[^~\n]+?~)'
+    r'|\^\{[^}\n]{1,24}\}'
+    r'|_\{[^}\n]{1,24}\}'
+    r'|\^[A-Za-z0-9_+\-*/,.()α-ωΑ-Ω]{1,12}\^'
+    r'|(?<![0-9.])~[A-Za-z0-9_+\-α-ωΑ-Ω]{1,10}(?:,[A-Za-z0-9_+\-α-ωΑ-Ω]{1,4})?~)'
 )
 
 LEAD_CHAP_RE = re.compile(r'^第\s*\d+\s*章\s*')
@@ -387,6 +395,16 @@ class CourseReportBuilder:
         self.targets = {}         # semantic id -> {'kind', 'bm', 'cached', 'toc_bm'}
         self.toc_entries = []     # [{'level', 'num', 'title', 'toc_bm', 'numbered'}]
 
+        # 模式与分节开关（FB-002：支持 full 5节标准版 / light 2节精简版 / 细粒度开关自由组合）
+        raw_mode = str(config.get('mode') or 'full').strip().lower()
+        if raw_mode not in ('full', 'light'):
+            raise ValueError("mode 仅支持 'full' 或 'light'，收到：%r" % raw_mode)
+        self.mode = raw_mode
+        default_on = (raw_mode == 'full')
+        self.include_abstract = bool(config['include_abstract']) if 'include_abstract' in config else default_on
+        self.include_toc = bool(config['include_toc']) if 'include_toc' in config else default_on
+        self.include_references = bool(config['include_references']) if 'include_references' in config else default_on
+
         # 参考文献尾注登记表（按正文首次引用顺序分配；同时支持 dict 与 list[{"id","text"}]）
         self.ref_catalog = {}     # key -> text
         raw_refs = config.get('references')
@@ -592,12 +610,15 @@ class CourseReportBuilder:
                         }
                     scan_blocks(sub.get('blocks'))
 
-        # 参考文献固定收入一级目录（无编号）
-        self.ref_toc_bm = self.make_toc_bm_name()
-        self.toc_entries.append({
-            'level': 1, 'num': '', 'title': '参考文献',
-            'toc_bm': self.ref_toc_bm, 'numbered': False,
-        })
+        # 参考文献仅在启用时收入一级目录（无编号）
+        if self.include_references:
+            self.ref_toc_bm = self.make_toc_bm_name()
+            self.toc_entries.append({
+                'level': 1, 'num': '', 'title': '参考文献',
+                'toc_bm': self.ref_toc_bm, 'numbered': False,
+            })
+        else:
+            self.ref_toc_bm = None
         if self.cfg.get('acknowledgement'):
             self.ack_toc_bm = self.make_toc_bm_name()
             self.toc_entries.append({
@@ -739,14 +760,20 @@ class CourseReportBuilder:
                         )
                 else:
                     add_run(p, tok, base_rPr)
+            elif tok in ('\\~', '\\^'):
+                add_run(p, tok[1], base_rPr)
             elif tok.startswith('**') and tok.endswith('**') and len(tok) > 4:
                 add_run(p, tok[2:-2], make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=True, italic=italic))
             elif tok.startswith('*') and tok.endswith('*') and len(tok) > 2:
                 add_run(p, tok[1:-1], make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, italic=True))
+            elif tok.startswith('^{') and tok.endswith('}') and len(tok) > 3:
+                add_run(p, tok[2:-1], make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, vert_align='superscript', hint=None))
+            elif tok.startswith('_{') and tok.endswith('}') and len(tok) > 3:
+                add_run(p, tok[2:-1], make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, vert_align='subscript', hint=None))
             elif tok.startswith('^') and tok.endswith('^') and len(tok) > 2:
-                add_run(p, tok[1:-1], make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, vert_align='superscript'))
+                add_run(p, tok[1:-1], make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, vert_align='superscript', hint=None))
             elif tok.startswith('~') and tok.endswith('~') and len(tok) > 2:
-                add_run(p, tok[1:-1], make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, vert_align='subscript'))
+                add_run(p, tok[1:-1], make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, vert_align='subscript', hint=None))
             else:
                 add_run(p, tok, base_rPr)
 
@@ -1254,47 +1281,46 @@ class CourseReportBuilder:
         add_run(p_kw, kw_zh_str, make_rPr(east='宋体', ascii_font='Times New Roman', sz=24))
         out.append(p_kw)
 
-        # 英文摘要标题
-        p_et = mk('p')
-        pPr_et = mk('pPr')
-        pPr_et.append(mk('pageBreakBefore'))
-        pPr_et.append(mk('spacing', {'before': '249', 'beforeLines': '80', 'after': '156', 'afterLines': '50', 'line': '360', 'lineRule': 'auto'}))
-        pPr_et.append(mk('jc', {'val': 'center'}))
-        rPr_et = make_rPr(east='Times New Roman', ascii_font='Times New Roman', sz=36, bold=True, hint=None)
-        pPr_et.append(clone_el(rPr_et))
-        p_et.append(pPr_et)
-        add_run(p_et, 'ABSTRACT', rPr_et)
-        out.append(p_et)
-
-        # 英文摘要正文（首行缩进 2.5 字符 = 600 缇）
+        # 英文摘要（FB-002：当 abstract_en 与 keywords_en 均为空时自动跳过，不输出空白英文摘要页）
         abs_en = self.cfg.get('abstract_en', '')
-        en_paras = abs_en if isinstance(abs_en, list) else [p for p in str(abs_en).split('\n') if p.strip()]
-        rPr_en = make_rPr(east='Times New Roman', ascii_font='Times New Roman', sz=24, hint=None)
-        for txt in en_paras:
-            p = mk('p')
-            pPr = mk('pPr')
-            pPr.append(mk('spacing', {'line': '360', 'lineRule': 'auto'}))
-            pPr.append(mk('ind', {'firstLine': '600', 'firstLineChars': '250'}))
-            pPr.append(mk('jc', {'val': 'both'}))
-            pPr.append(clone_el(rPr_en))
-            p.append(pPr)
-            add_run(p, txt, rPr_en)
-            out.append(p)
-
-        # 空行
-        out.append(mk('p'))
-
-        # 英文关键词（无缩进，1.5 倍行距，逗号隔开）
+        en_paras = [str(p).strip() for p in abs_en if str(p).strip()] if isinstance(abs_en, list) else [p.strip() for p in str(abs_en).split('\n') if p.strip()]
         kw_en = self.cfg.get('keywords_en') or []
-        kw_en_str = ', '.join(kw_en) if isinstance(kw_en, list) else str(kw_en)
-        p_ekw = mk('p')
-        pPr_ekw = mk('pPr')
-        pPr_ekw.append(mk('spacing', {'line': '360', 'lineRule': 'auto'}))
-        pPr_ekw.append(mk('jc', {'val': 'both'}))
-        p_ekw.append(pPr_ekw)
-        add_run(p_ekw, 'Keywords:', make_rPr(east='Times New Roman', ascii_font='Times New Roman', sz=24, bold=True, hint=None))
-        add_run(p_ekw, ' ' + kw_en_str, rPr_en)
-        out.append(p_ekw)
+        kw_en_str = ', '.join(str(k).strip() for k in kw_en if str(k).strip()) if isinstance(kw_en, list) else str(kw_en).strip()
+
+        if en_paras or kw_en_str:
+            p_et = mk('p')
+            pPr_et = mk('pPr')
+            pPr_et.append(mk('pageBreakBefore'))
+            pPr_et.append(mk('spacing', {'before': '249', 'beforeLines': '80', 'after': '156', 'afterLines': '50', 'line': '360', 'lineRule': 'auto'}))
+            pPr_et.append(mk('jc', {'val': 'center'}))
+            rPr_et = make_rPr(east='Times New Roman', ascii_font='Times New Roman', sz=36, bold=True, hint=None)
+            pPr_et.append(clone_el(rPr_et))
+            p_et.append(pPr_et)
+            add_run(p_et, 'ABSTRACT', rPr_et)
+            out.append(p_et)
+
+            rPr_en = make_rPr(east='Times New Roman', ascii_font='Times New Roman', sz=24, hint=None)
+            for txt in en_paras:
+                p = mk('p')
+                pPr = mk('pPr')
+                pPr.append(mk('spacing', {'line': '360', 'lineRule': 'auto'}))
+                pPr.append(mk('ind', {'firstLine': '600', 'firstLineChars': '250'}))
+                pPr.append(mk('jc', {'val': 'both'}))
+                pPr.append(clone_el(rPr_en))
+                p.append(pPr)
+                add_run(p, txt, rPr_en)
+                out.append(p)
+
+            out.append(mk('p'))
+
+            p_ekw = mk('p')
+            pPr_ekw = mk('pPr')
+            pPr_ekw.append(mk('spacing', {'line': '360', 'lineRule': 'auto'}))
+            pPr_ekw.append(mk('jc', {'val': 'both'}))
+            pPr_ekw.append(pPr_ekw)
+            add_run(p_ekw, 'Keywords:', make_rPr(east='Times New Roman', ascii_font='Times New Roman', sz=24, bold=True, hint=None))
+            add_run(p_ekw, ' ' + kw_en_str, rPr_en)
+            out.append(p_ekw)
 
         # 第 2 节分节段
         p_s2 = mk('p')
@@ -1447,6 +1473,122 @@ class CourseReportBuilder:
 
         return serialize_xml(root, orig_raw)
 
+    # ---------------- FB-004：封面 5×2 浮动信息表长学号/列宽自适应
+    @staticmethod
+    def _text_em_width(text: str) -> float:
+        w = 0.0
+        for ch in str(text):
+            if ord(ch) > 127:
+                w += 1.0
+            elif ch in ' .,;:/-':
+                w += 0.35
+            else:
+                w += 0.56
+        return w
+
+    def _adjust_cover_info_table(self, cover_elements, cover_cfg):
+        cover_tbl = next((el for el in cover_elements if el.tag == q('tbl')), None)
+        if cover_tbl is None:
+            return
+        grid = cover_tbl.find(q('tblGrid'))
+        cols = grid.findall(q('gridCol')) if grid is not None else []
+        if len(cols) < 2:
+            return
+        orig_w2 = int(cols[1].get(q('w')) or 3699)
+        tblp = cover_tbl.find(q('tblPr') + '/' + q('tblpPr'))
+        orig_x = int(tblp.get(q('tblpX')) or 3310) if tblp is not None else 3310
+
+        sid_text = str(cover_cfg.get('student_id') or '').strip()
+        name_text = str(cover_cfg.get('name') or '').strip()
+        explicit_col_cm = cover_cfg.get('table_value_col_cm')
+        explicit_sid_pt = cover_cfg.get('student_id_pt')
+
+        new_w2 = orig_w2
+        if explicit_col_cm is not None:
+            new_w2 = max(2800, min(6200, int(round(float(explicit_col_cm) / 2.54 * 1440))))
+
+        sid_em = self._text_em_width(sid_text)
+        name_em = self._text_em_width(name_text)
+        target_sid_pt = float(explicit_sid_pt) if explicit_sid_pt is not None else None
+
+        # 未显式指定字号时，若学号按默认 14pt 超出单行可用宽度，自动适配字号与适度列宽
+        avail = new_w2 - 240
+        if target_sid_pt is None and sid_em * 280 > avail:
+            # 若未显式锁定列宽，优先在安全上限（8.9 cm ≈ 5046 dxa）内兼顾扩列与温和降字号，力争单行排下、不挂行尾标点
+            if explicit_col_cm is None:
+                chosen = None
+                for cand_pt in (12.0, 11.0, 10.5, 10.0):
+                    need_w = int(sid_em * (cand_pt * 20) + 280)
+                    if need_w <= 5046:
+                        chosen = (cand_pt, max(orig_w2, need_w))
+                        break
+                if chosen is not None:
+                    target_sid_pt, new_w2 = chosen
+                else:
+                    target_sid_pt = 10.0
+                    new_w2 = 5046
+            else:
+                for cand_pt in (12.0, 11.0, 10.5, 10.0, 9.5):
+                    if sid_em * (cand_pt * 20) <= avail:
+                        target_sid_pt = cand_pt
+                        break
+                else:
+                    target_sid_pt = 10.0
+
+        # 多人姓名同样在未锁列宽时适度防折行
+        if explicit_col_cm is None and name_em * 280 > (new_w2 - 240):
+            need_name_w = int(name_em * 280 + 280)
+            if need_name_w <= 5046:
+                new_w2 = max(new_w2, need_name_w)
+
+        # 应用新列宽并按宽度差左移 tblpX 保持水平居中
+        if new_w2 != orig_w2:
+            cols[1].set(q('w'), str(new_w2))
+            for tr in cover_tbl.findall(q('tr')):
+                tcs = tr.findall(q('tc'))
+                if len(tcs) >= 2:
+                    tcW = tcs[1].find(q('tcPr') + '/' + q('tcW'))
+                    if tcW is not None:
+                        tcW.set(q('w'), str(new_w2))
+            if tblp is not None:
+                delta = new_w2 - orig_w2
+                new_x = max(1440, orig_x - int(round(delta / 2.0)))
+                tblp.set(q('tblpX'), str(new_x))
+
+        # 应用学号行（第 2 行，含“学号”标签）字号
+        if target_sid_pt is not None:
+            sz_hp = str(int(round(target_sid_pt * 2)))
+            for tr in cover_tbl.findall(q('tr')):
+                tcs = tr.findall(q('tc'))
+                if len(tcs) < 2:
+                    continue
+                lbl = re.sub(r'[\s\u3000]+', '', ''.join(t.text or '' for t in tcs[0].iter(q('t'))))
+                if '学号' not in lbl:
+                    continue
+                for p in tcs[1].findall(q('p')):
+                    pPr = p.find(q('pPr'))
+                    if pPr is not None:
+                        pr_rpr = pPr.find(q('rPr'))
+                        if pr_rpr is not None:
+                            for stag in ('sz', 'szCs'):
+                                el = pr_rpr.find(q(stag))
+                                if el is not None:
+                                    el.set(q('val'), sz_hp)
+                    for r in p.findall(q('r')):
+                        rPr = r.find(q('rPr'))
+                        if rPr is None:
+                            rPr = mk('rPr')
+                            r.insert(0, rPr)
+                        for stag in ('sz', 'szCs'):
+                            el = rPr.find(q(stag))
+                            if el is None:
+                                el = mk(stag)
+                                rPr.append(el)
+                            el.set(q('val'), sz_hp)
+                        r_order = {q(t): i for i, t in enumerate(RPR_ORDER)}
+                        rPr[:] = sorted(list(rPr), key=lambda el: r_order.get(el.tag, 999))
+                break
+
     # ---------------- 主构建流程
     def build(self, out_path: Path):
         with zipfile.ZipFile(self.template_path, 'r') as zin:
@@ -1551,6 +1693,9 @@ class CourseReportBuilder:
                         if val is not None and str(val) != '':
                             replace_across_runs(p, ph, str(val))
 
+            # FB-004：多人小组封面长学号/多姓名自适应（支持显式 student_id_pt / table_value_col_cm 或超长自动适配）
+            self._adjust_cover_info_table(cover_elements, cover_cfg)
+
             # 可选替换封面校徽图片
             logo_raw_path = cover_cfg.get('logo_path')
             if logo_raw_path:
@@ -1573,46 +1718,56 @@ class CourseReportBuilder:
             # Pass 1 预建编号与书签索引
             self.pass1_index()
 
-            # Pass 2 组装新的 body
+            # Pass 2 组装新的 body（FB-002：按开关动态组装 2/3/4/5 节）
             new_body_children = list(cover_elements)
-            new_body_children.extend(self.build_section2_abstract(sect2_pr))
-            new_body_children.extend(self.build_section3_toc(sect3_pr))
+            if self.include_abstract:
+                new_body_children.extend(self.build_section2_abstract(sect2_pr))
+            if self.include_toc:
+                new_body_children.extend(self.build_section3_toc(sect3_pr))
 
-            # 正文各章
+            # 正文各章（先渲染正文，以便确认是否实际引用了尾注）
+            chapter_blocks = []
             for ch in self.cfg.get('chapters') or []:
-                new_body_children.append(self.build_heading(1, ch['_disp_title'], ch['_toc_bm'], numbered=True, ref_bm=ch.get('_ref_bm')))
-                new_body_children.extend(self.build_blocks(ch.get('blocks')))
+                chapter_blocks.append(self.build_heading(1, ch['_disp_title'], ch['_toc_bm'], numbered=True, ref_bm=ch.get('_ref_bm')))
+                chapter_blocks.extend(self.build_blocks(ch.get('blocks')))
                 for sec in ch.get('sections') or []:
-                    new_body_children.append(self.build_heading(2, sec['_clean_title'], sec['_toc_bm'], numbered=True, ref_bm=sec.get('_ref_bm')))
-                    new_body_children.extend(self.build_blocks(sec.get('blocks')))
+                    chapter_blocks.append(self.build_heading(2, sec['_clean_title'], sec['_toc_bm'], numbered=True, ref_bm=sec.get('_ref_bm')))
+                    chapter_blocks.extend(self.build_blocks(sec.get('blocks')))
                     for sub in sec.get('subsections') or []:
-                        new_body_children.append(self.build_heading(3, sub['_clean_title'], sub['_toc_bm'], numbered=True, ref_bm=sub.get('_ref_bm')))
-                        new_body_children.extend(self.build_blocks(sub.get('blocks')))
+                        chapter_blocks.append(self.build_heading(3, sub['_clean_title'], sub['_toc_bm'], numbered=True, ref_bm=sub.get('_ref_bm')))
+                        chapter_blocks.extend(self.build_blocks(sub.get('blocks')))
+            new_body_children.extend(chapter_blocks)
 
-            # 参考文献（无编号一级标题 18pt）+ 干净普通空段承载第 4 节 sectPr（无幽灵空标题！）
-            new_body_children.append(self.build_heading(1, '参考文献', self.ref_toc_bm, numbered=False, sz=36, pbb=True))
-            p_s4 = mk('p')
-            pPr_s4 = mk('pPr')
-            pPr_s4.append(sect4_pr)
-            p_s4.append(pPr_s4)
-            new_body_children.append(p_s4)
-
-            # 第 5 节（可选致谢，否则留空段）+ 最终 sectPr
+            # 若正文实际引用了尾注，自动确保输出参考文献与承载 sectEnd 的末节
+            emit_refs = self.include_references or bool(self.cited_order)
             ack_list = self.cfg.get('acknowledgement') or []
-            if ack_list:
-                # 致谢使用正文页边距 2.5 / 3.0 cm
-                pg_mar = sect5_pr.find(q('pgMar'))
-                if pg_mar is not None:
-                    pg_mar.set(q('top'), '1418')
-                    pg_mar.set(q('bottom'), '1418')
-                    pg_mar.set(q('left'), '1701')
-                    pg_mar.set(q('right'), '1701')
-                new_body_children.append(self.build_heading(1, '致  谢', self.ack_toc_bm, numbered=False, sz=36, pbb=True))
-                for txt in ack_list:
-                    new_body_children.append(self.build_body_p(str(txt)))
+            if emit_refs or ack_list:
+                if emit_refs:
+                    ref_bm = self.ref_toc_bm or self.make_toc_bm_name()
+                    new_body_children.append(self.build_heading(1, '参考文献', ref_bm, numbered=False, sz=36, pbb=True))
+                p_s4 = mk('p')
+                pPr_s4 = mk('pPr')
+                pPr_s4.append(sect4_pr)
+                p_s4.append(pPr_s4)
+                new_body_children.append(p_s4)
+
+                # 末节（可选致谢，否则留空段承载 sectEnd 尾注）+ 最终 sectPr
+                if ack_list:
+                    pg_mar = sect5_pr.find(q('pgMar'))
+                    if pg_mar is not None:
+                        pg_mar.set(q('top'), '1418')
+                        pg_mar.set(q('bottom'), '1418')
+                        pg_mar.set(q('left'), '1701')
+                        pg_mar.set(q('right'), '1701')
+                    new_body_children.append(self.build_heading(1, '致  谢', self.ack_toc_bm, numbered=False, sz=36, pbb=True))
+                    for txt in ack_list:
+                        new_body_children.append(self.build_body_p(str(txt)))
+                else:
+                    new_body_children.append(mk('p'))
+                new_body_children.append(sect5_pr)
             else:
-                new_body_children.append(mk('p'))
-            new_body_children.append(sect5_pr)
+                # 精简无尾注模式（如 2 节封面+正文 或 3 节封面+摘要+正文）：正文节直接作为 body 末尾 sectPr
+                new_body_children.append(sect4_pr)
 
             for el in list(body):
                 body.remove(el)
@@ -1742,8 +1897,10 @@ class CourseReportBuilder:
                     zout.writestr(mpath, mbytes)
 
         return {
+            'mode': self.mode,
+            'sections': len(list(doc_root.iter(q('sectPr')))),
             'chapters': len(self.cfg.get('chapters') or []),
-            'toc_entries': len(self.toc_entries),
+            'toc_entries': len(self.toc_entries) if self.include_toc else 0,
             'targets': len(self.targets),
             'endnotes': len(self.cited_order),
             'images': len(self.new_media),
@@ -1770,6 +1927,7 @@ def main():
     builder = CourseReportBuilder(tpl_path, config, cfg_path.parent)
     stats = builder.build(out_path)
     print('已生成课程报告：%s' % out_path)
+    print('  模式 / 分节数       : %s / %d 节' % (stats['mode'], stats['sections']))
     print('  章节数 / 目录条目数 : %d / %d' % (stats['chapters'], stats['toc_entries']))
     print('  可交叉引用目标数    : %d（图/表/公式/算法/章节）' % stats['targets'])
     print('  原生尾注参考文献数  : %d' % stats['endnotes'])

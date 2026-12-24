@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""课程报告 / 毕业论文 .docx 格式、反水印与轻量文风自检（v1.4）
+"""课程报告 / 毕业论文 .docx 格式、反水印与轻量文风自检（v1.5）
 
 用法:
-    python check_report.py 报告.docx
+    python check_report.py 报告.docx [--mode auto|full|light]
 
 只依赖 Python 3 标准库（zipfile + xml.etree）。
 输出 PASS / WARN / FAIL 三类结果，退出码：0 = 无 FAIL；1 = 存在 FAIL。
 """
 
+import argparse
 import sys
 import os
 import re
@@ -684,7 +685,7 @@ def is_algorithm_table(tbl):
 
 
 def split_sections(blocks):
-    """按 sectPr 边界将顶层段落分入各节：0封面 / 1摘要 / 2目录 / 3正文 / 4末节。"""
+    """按 sectPr 边界将顶层段落分入各节：0封面 / 1..N 其余节。"""
     sec_ps, cur = [], []
     for el in blocks:
         if el.tag == W + 'p':
@@ -696,8 +697,95 @@ def split_sections(blocks):
     return sec_ps
 
 
+def classify_sections(sec_ps, styles):
+    """按节内实际内容智能识别封面/摘要/目录/正文/末节索引，支持 2/3/4/5 节且永不把封面混入正文。"""
+    n = len(sec_ps)
+    if n <= 1:
+        return {'cover': None, 'abstract': None, 'toc': None, 'body': 0 if n == 1 else None, 'tail': None}
+
+    cover_idx = 0
+    abs_idx = None
+    toc_idx = None
+    heading_secs = []
+
+    for i in range(1, n):
+        ps = sec_ps[i]
+        texts = [ptext(p).strip() for p in ps if ptext(p).strip()]
+        has_toc_style = any(toc_level(p, styles) is not None for p in ps)
+        has_toc_field = any('TOC' in instr_text(p) for p in ps)
+        has_toc_title = any(re.match(r'^目\s*录$', t) for t in texts)
+        if toc_idx is None and (has_toc_style or has_toc_field or has_toc_title):
+            toc_idx = i
+            continue
+
+        has_abs_title = any(re.match(r'^摘\s*要$', t) or t.upper() == 'ABSTRACT' for t in texts)
+        has_kw = any(t.startswith('关键词') or re.match(r'^Keywords\s*:', t, re.I) for t in texts)
+        if abs_idx is None and (has_abs_title or has_kw):
+            abs_idx = i
+            continue
+
+        # 统计非「致谢」章节标题，区分正文节与致谢末节
+        h_texts = [ptext(p).strip() for p in ps if heading_level(p, styles) is not None and ptext(p).strip()]
+        non_ack_h = [t for t in h_texts if not re.match(r'^致\s*谢$', t)]
+        if non_ack_h:
+            heading_secs.append((i, len(non_ack_h), len(texts)))
+
+    if heading_secs:
+        body_idx = max(heading_secs, key=lambda x: (x[1], x[2]))[0]
+    else:
+        cands = [i for i in range(1, n) if i not in (abs_idx, toc_idx)]
+        if len(cands) >= 2 and not any(ptext(p).strip() for p in sec_ps[cands[-1]]):
+            body_idx = cands[-2]
+        elif cands:
+            body_idx = cands[0]
+        else:
+            body_idx = 1
+
+    tail_idx = (n - 1) if (body_idx is not None and body_idx < n - 1) else None
+    return {
+        'cover': cover_idx,
+        'abstract': abs_idx,
+        'toc': toc_idx,
+        'body': body_idx,
+        'tail': tail_idx,
+    }
+
+
+def scan_suspicious_subscripts(paragraphs):
+    """检测疑似因成对半角 ~ 范围符号误触发的异常下标（>12 字符、含中文标点或连续≥3 汉字）。"""
+    hits = []
+    cn_punct_re = re.compile(r'[，。、；：（）？！]')
+    cn_run_re = re.compile(r'[\u4e00-\u9fff]{3,}')
+    for p in paragraphs:
+        buf = []
+
+        def flush():
+            if not buf:
+                return
+            seg = ''.join(buf).strip()
+            buf.clear()
+            if not seg:
+                return
+            if len(seg) > 12 or cn_punct_re.search(seg) or cn_run_re.search(seg):
+                hits.append(seg[:28])
+
+        for ch in p:
+            if ch.tag != W + 'r':
+                flush()
+                continue
+            va = ch.find(W + 'rPr/' + W + 'vertAlign')
+            is_sub = va is not None and va.get(W + 'val') == 'subscript'
+            txt = ''.join(t.text or '' for t in ch.iter(W + 't'))
+            if is_sub and txt:
+                buf.append(txt)
+            elif txt or ch.find(W + 'tab') is not None:
+                flush()
+        flush()
+    return hits
+
+
 # ---------------------------------------------------------------- 主检查
-def check(path):
+def check(path, mode='auto'):
     r = Report()
 
     if not os.path.isfile(path):
@@ -733,18 +821,44 @@ def check(path):
             sid_by_name[nm] = sid
     caption_sid = sid_by_name.get(CAPTION_STYLE_NAME)
 
-    cover_ps = sec_ps[0] if len(sec_ps) >= 2 else []
-    abstract_ps = sec_ps[1] if len(sec_ps) >= 3 else []
-    body_sec_ps = sec_ps[3] if len(sec_ps) >= 5 else direct_ps
+    # FB-003：按内容识别各节角色，正文采样始终排除封面节 sec_ps[0]
+    sec_roles = classify_sections(sec_ps, styles)
+    cover_idx = sec_roles['cover']
+    abs_idx = sec_roles['abstract']
+    toc_idx = sec_roles['toc']
+    body_idx = sec_roles['body']
+    tail_idx = sec_roles['tail']
+
+    cover_ps = sec_ps[cover_idx] if cover_idx is not None else []
+    abstract_ps = sec_ps[abs_idx] if abs_idx is not None else []
+    body_sec_ps = sec_ps[body_idx] if body_idx is not None else [p for p in direct_ps if p not in cover_ps]
 
     # ------------------------------------------------ 1. 页面与分节
     sects = list(doc.iter(W + 'sectPr'))
     n = len(sects)
+    is_light = (mode == 'light') or (mode == 'auto' and n in (2, 3, 4) and (toc_idx is None or tail_idx is None))
+    role_labels = []
+    for i in range(n):
+        if i == cover_idx:
+            role_labels.append('封面')
+        elif i == abs_idx:
+            role_labels.append('摘要')
+        elif i == toc_idx:
+            role_labels.append('目录')
+        elif i == body_idx:
+            role_labels.append('正文')
+        elif i == tail_idx:
+            role_labels.append('末节')
+        else:
+            role_labels.append('节%d' % (i + 1))
+
     if n == EXPECTED_SECTIONS:
-        r.ok('页面与分节', '分节数为 %d（封面/摘要/目录/正文/末节）' % n)
+        r.ok('页面与分节', '分节数为 %d（%s）' % (n, '/'.join(role_labels)))
+    elif is_light and 2 <= n <= 4:
+        r.ok('页面与分节', '分节数为 %d（精简模式：%s）' % (n, '/'.join(role_labels)))
     else:
         r.warn('页面与分节', '分节数为 %d，规范期望 %d' % (n, EXPECTED_SECTIONS),
-               '分节不对会导致页码与页眉失控')
+               '当前结构（%s）；若为轻量/分报告可加 --mode light' % '/'.join(role_labels))
 
     pgsz = None
     for sp in sects:
@@ -770,12 +884,12 @@ def check(path):
         l, ri = ival(m, 'left'), ival(m, 'right')
         if not near(ival(m, 'header'), HDR_DIST) or not near(ival(m, 'footer'), FTR_DIST):
             dist_bad += 1
-        if i == n - 1:
+        if tail_idx is not None and i == tail_idx:
             continue
-        if i == n - 2:
+        if body_idx is not None and i == body_idx:
             body_ok = (near(t, BODY_MARGIN_TB) and near(b, BODY_MARGIN_TB)
                        and near(l, BODY_MARGIN_LR) and near(ri, BODY_MARGIN_LR))
-        else:
+        elif body_idx is None or i < body_idx:
             if not (near(t, FRONT_MARGIN_TB) and near(b, FRONT_MARGIN_TB)
                     and near(l, FRONT_MARGIN_LR) and near(ri, FRONT_MARGIN_LR)):
                 front_bad += 1
@@ -793,22 +907,26 @@ def check(path):
     else:
         r.warn('页面与分节', '页眉/页脚距边界 1.5cm / 1.75cm', '%d 个节不符' % dist_bad)
 
-    # ------------------------------------------------ 2. 页码与页眉（逐节精准断言）
-    if n >= 4:
-        p3 = sects[2].find(W + 'pgNumType')
-        if p3 is not None and p3.get(W + 'fmt') == 'upperRoman' and ival(p3, 'start') == 1:
-            r.ok('页码与页眉', '目录节（第 3 节）页码为罗马数字从 I 开始')
+    # ------------------------------------------------ 2. 页码与页眉（按实际识别的目录/正文节精准断言）
+    if toc_idx is not None and toc_idx < n:
+        p_toc = sects[toc_idx].find(W + 'pgNumType')
+        if p_toc is not None and p_toc.get(W + 'fmt') == 'upperRoman' and ival(p_toc, 'start') == 1:
+            r.ok('页码与页眉', '目录节（第 %d 节）页码为罗马数字从 I 开始' % (toc_idx + 1))
         else:
-            r.fail('页码与页眉', '目录节（第 3 节）页码为罗马数字从 I 开始',
-                   '第 3 节缺少 fmt=upperRoman start=1')
-        p4 = sects[3].find(W + 'pgNumType')
-        if p4 is not None and ival(p4, 'start') == 1 and p4.get(W + 'fmt') in (None, 'decimal'):
-            r.ok('页码与页眉', '正文节（第 4 节）阿拉伯数字页码从 1 开始')
+            r.fail('页码与页眉', '目录节（第 %d 节）页码为罗马数字从 I 开始' % (toc_idx + 1),
+                   '第 %d 节缺少 fmt=upperRoman start=1' % (toc_idx + 1))
+    elif not is_light:
+        r.warn('页码与页眉', '目录节页码为罗马数字从 I 开始', '未识别到目录节')
+
+    if body_idx is not None and body_idx < n:
+        p_body = sects[body_idx].find(W + 'pgNumType')
+        if p_body is not None and ival(p_body, 'start') == 1 and p_body.get(W + 'fmt') in (None, 'decimal'):
+            r.ok('页码与页眉', '正文节（第 %d 节）阿拉伯数字页码从 1 开始' % (body_idx + 1))
         else:
-            r.fail('页码与页眉', '正文节（第 4 节）阿拉伯数字页码从 1 开始',
-                   '第 4 节未设置阿拉伯数字 start=1')
+            r.fail('页码与页眉', '正文节（第 %d 节）阿拉伯数字页码从 1 开始' % (body_idx + 1),
+                   '第 %d 节未设置阿拉伯数字 start=1' % (body_idx + 1))
     else:
-        r.warn('页码与页眉', '目录与正文分节页码', '分节数不足 4，跳过')
+        r.warn('页码与页眉', '正文节分节页码', '未识别到独立正文节')
 
     if not sects:
         r.warn('页码与页眉', '封面不显示页码', '未读到节属性')
@@ -1130,7 +1248,10 @@ def check(path):
     toc_ps = [(toc_level(p, styles), p) for p in doc.iter(W + 'p') if toc_level(p, styles) is not None]
     real_h = len(num_h) + len(unnum_h)
     if not toc_ps:
-        r.warn('目录', '目录条目按 toc 1/2/3 样式排版', '未检出 toc 样式条目')
+        if is_light and toc_idx is None:
+            r.ok('目录', '精简无目录模式（已跳过 TOC 条目检查）')
+        else:
+            r.warn('目录', '目录条目按 toc 1/2/3 样式排版', '未检出 toc 样式条目')
     else:
         r.ok('目录', '目录条目按 toc 1/2/3 样式排版',
              '一级 %d / 二级 %d / 三级 %d'
@@ -1318,6 +1439,8 @@ def check(path):
     doc_instr = ' '.join(instr_text(p) for p in doc.iter(W + 'p'))
     if 'TOC' in doc_instr:
         r.ok('表格与域', '目录由 TOC 域自动生成')
+    elif is_light and toc_idx is None:
+        r.ok('表格与域', '目录域检查（精简无目录模式，已跳过）')
     else:
         r.fail('表格与域', '目录由 TOC 域自动生成', 'document.xml 中无 TOC 域')
     for seq, label in (('SEQ 图', '图'), ('SEQ 表', '表')):
@@ -1364,6 +1487,7 @@ def check(path):
         r.ok('参考文献与交叉引用', '无“如上图/如下图”模糊引用（批注 16）')
 
     # 原生尾注参考文献检查
+    has_ref_heading = any(re.match(r'^参\s*考\s*文\s*献$', ptext(p).strip()) for p in doc.iter(W + 'p'))
     settings_root = ET.fromstring(z.read('word/settings.xml'))
     en_pos = settings_root.find(W + 'endnotePr/' + W + 'pos')
     if en_pos is not None and en_pos.get(W + 'val') == 'sectEnd':
@@ -1371,12 +1495,12 @@ def check(path):
     else:
         r.warn('参考文献与交叉引用', '尾注位置设为节末尾（sectEnd）', 'settings.xml 未设 sectEnd')
 
-    if n >= 4:
-        en_fmt = sects[3].find(W + 'endnotePr/' + W + 'numFmt')
+    if body_idx is not None and body_idx < n:
+        en_fmt = sects[body_idx].find(W + 'endnotePr/' + W + 'numFmt')
         if en_fmt is not None and en_fmt.get(W + 'val') == 'decimal':
-            r.ok('参考文献与交叉引用', '第 4 节尾注编号为阿拉伯数字（decimal）')
+            r.ok('参考文献与交叉引用', '正文节（第 %d 节）尾注编号为阿拉伯数字（decimal）' % (body_idx + 1))
         else:
-            r.warn('参考文献与交叉引用', '第 4 节尾注编号为阿拉伯数字（decimal）', '默认可能显示罗马数字 i,ii')
+            r.warn('参考文献与交叉引用', '正文节（第 %d 节）尾注编号为阿拉伯数字（decimal）' % (body_idx + 1), '默认可能显示罗马数字 i,ii')
 
     if 'word/endnotes.xml' in names:
         en_root = ET.fromstring(z.read('word/endnotes.xml'))
@@ -1427,6 +1551,8 @@ def check(path):
             else:
                 r.warn('参考文献与交叉引用', '参考文献条目格式（1.5倍/两端对齐/悬挂2字符）',
                        '%d/%d 条不符' % (en_bad_fmt, en_cnt))
+        elif is_light and not has_ref_heading:
+            r.ok('参考文献与交叉引用', '原生尾注参考文献条目（精简无参考文献模式，已跳过）')
         else:
             r.warn('参考文献与交叉引用', '原生尾注参考文献条目', 'endnotes.xml 中无文献条目')
 
@@ -1572,6 +1698,15 @@ def check(path):
         r.ok('元数据与工具残留', '中文正文间距自然（无机械盘古之白）',
              '检出 %d/%d 处' % (spaced, total_mix) if total_mix else '无中英混排样本')
 
+    # FB-001：检测疑似因成对半角 ~ 误触发的异常下标（正文 + 摘要 + 数据表）
+    sub_scan_ps = list(abstract_ps) + list(body_sec_ps) + [p for t in data_tbls for p in t.iter(W + 'p')]
+    bad_subs = scan_suspicious_subscripts(sub_scan_ps)
+    if bad_subs:
+        r.warn('元数据与工具残留', '无疑似误触发的异常长/中文下标（成对 ~ 排查）',
+               '检出 %d 处：%s（范围请用全角 ～ 或 \\~ 转义）' % (len(bad_subs), '；'.join(bad_subs[:3])))
+    else:
+        r.ok('元数据与工具残留', '无疑似误触发的异常长/中文下标（成对 ~ 排查）')
+
     # ------------------------------------------------ 14. 文风与表达自查（仅作 WARN 人工复核提示，不设 FAIL）
     # 14.1 句长节奏（防过度去 AI 味导致的电报碎句腔：全文高比例或单段连续碎句）
     long_prose = [t for t in zh_prose_texts if len(re.findall(r'[\u4e00-\u9fff]', t)) >= 25]
@@ -1662,16 +1797,17 @@ def check(path):
 
 
 def main():
-    if len(sys.argv) != 2:
-        print(__doc__)
-        sys.exit(2)
     try:
         sys.stdout.reconfigure(encoding='utf-8')
     except Exception:
         pass
-    path = sys.argv[1]
-    print('检查文件：%s' % path)
-    fails = check(path).render()
+    parser = argparse.ArgumentParser(description='课程报告 / 毕业论文 .docx 格式、反水印与轻量文风自检')
+    parser.add_argument('docx', help='待检查的 .docx 文件路径')
+    parser.add_argument('--mode', choices=['auto', 'full', 'light'], default='auto',
+                        help='检查模式：auto 自动识别 2/3/4/5 节，full 强制 5 节标准，light 适配精简/分报告（默认 auto）')
+    args = parser.parse_args()
+    print('检查文件：%s' % args.docx)
+    fails = check(args.docx, mode=args.mode).render()
     sys.exit(1 if fails else 0)
 
 
