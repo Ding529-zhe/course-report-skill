@@ -1,211 +1,83 @@
 ---
 name: course-report-docx
-description: 生成符合高校《课程报告》模板规范的 Word 长文档（课程设计报告、毕业论文/毕设报告、结课论文、实验报告）。当用户提到课程报告、课程设计报告、数据库课程设计、毕业论文、毕设、结课论文、实验报告、答辩报告、学校模板排版，或者要求"按模板写一份报告/论文"时使用。即使用户只说"帮我写一份 XX 报告"而没有点名模板，只要产出物是交给学校的 Word 报告，就应该使用本技能来套用页面、字体、标题编号、图表题注、页码与页眉规范，而不是用通用排版。技能内含完整格式规范、章节骨架与写作要求、以及可直接复用的 .docx 模板文件。
+description: >-
+  高校课程报告、实验报告、课程设计报告与毕业论文的统一写作、排版与去 AI 味工作台（v2.0）。
+  覆盖三类高频场景：(A) 已有稿件（.docx/.md/.txt/.tex）反水印与去 AI 味精修；
+  (B) 给定任意老师模板（表格型/章节型 .docx、PDF 任务书、.md/.tex 骨架或评分要求）结合真实项目素材的内容生成、原位填表与原生 SEQ/REF 域落盘；
+  (C) 老师未给特定模板时调用内置标准学术 2/3/4/5 节 .docx 模板（多级自动编号标题、STYLEREF+SEQ 题注、Ctrl+Click 交叉引用、原生尾注与 81+ 项专项校验）。
+  不用于山大《编译原理》固定实验模板（用 compiler-lab-report）、通用散文/评论轻润色（用 humanizer-zh）、自媒体深度改写（用 libai-skill）、PPT 清洗（用 ppt-humanizer）或纯存量 .docx 修订批注（用 word-docx）。
 agent_created: true
 metadata:
-  version: "1.5.0"
-  updated: "2026-12-23"
+  version: "2.0.0"
+  updated: "2026-12-24"
 ---
 
-# 课程报告 / 毕业论文 Word 文档
+# 高校报告与论文统一工作台（v2.0）
 
-这个技能把一份高校课程报告模板的全部排版规范固化下来，用于撰写和排版课程设计报告、毕业论文、实验报告等长文档。
-
-它的价值在于：学校对这类文档的格式要求非常琐碎（标题多级编号、题注域、交叉引用跳转、原生尾注参考文献、页码分节、目录收录范围……），任何一项不达标都可能被要求返工重排。把规范前置到写作与 OOXML 构建阶段，比写完再逐项对照检查要省力得多。
-
-**适用范围**：需要分章分节、带封面/摘要/目录/参考文献的正式 Word 报告。若只是一页纸的实验小结或没有格式要求的草稿，不必使用本技能。
+采用**「薄路由 + 纯标准库共享内核 + 三条隔离路径」**分层架构：按场景只加载当前路径的文档与脚本，避免冗余上下文开销与规则漂移。
 
 ---
 
-## 工作流程
+## 三条不可违背铁律
 
-### 第 1 步：确认任务要素
+1. **语义与事实保真优先于“去痕迹”**：绝不为显具体而编造实验指标、耗时、运行日志、代码片段或文献；不篡改“可能/约/尚未验证/仅适用于”等限定词；缺失素材一律标 `[待补：具体内容]`，终稿前由作者补齐。
+2. **模板边界严格服从**：老师给了任意模板或任务书时，栏目结构、编号、字数与文献硬规一律服从老师要求，绝不强套 5 节课程报告结构；仅当未提供模板或明确选用标准课程报告模板时进入预设路径。
+3. **双向纠偏守住工科/学术语域**：既清除工程水印与原生 AI 腔（高密对称括注、报幕过渡、机械短标签排比、英文摘要夸张词），也严防过度拆句导致的“电报碎句腔”与失真口语。
 
-先弄清楚要产出的东西，再动手写。需要确认的要素：
+---
 
-1. **报告类型与题目** —— 课程设计报告 / 毕业论文 / 实验报告；具体课题名称（写入 `{{REPORT_TITLE}}`）
-2. **课程名称** —— 用于正文页眉（模板占位符 `XXXXXXX课程报告`）
-3. **封面信息** —— 姓名 `{{NAME}}`、学号 `{{STUDENT_ID}}`、学院 `{{COLLEGE}}`、专业 `{{MAJOR}}`、年级 `{{GRADE}}`、日期 `{{DATE}}`（全部为原位占位符，自动替换且不破坏浮动表格版式）
-4. **章节要求** —— 学校/老师是否给了指定章节结构；有无页数、字数、参考文献数（默认 ≥ 10 篇且英文 ≥ 50%）要求
-5. **输出位置** —— 存到哪个目录、文件名怎么起
+## 三路径分流决策树（按需懒加载）
 
-如果用户没有明确给出，就把要素列成一张简短清单一次性问清楚，不要逐条追问。
+根据用户诉求匹配唯一路径，**只读取本路径列出的参考文件**：
 
-### 第 2 步：选择生成路径
+| 路径 | 触发场景 | 必读指南（懒加载） | 核心脚本 / 依赖 |
+| --- | --- | --- | --- |
+| **路径 A：已有稿件精修**（`mode_polish`） | 已有 `.docx`/`.md`/`.txt`/`.tex` 或文本草稿，要求降 AI 味、润色、查排版或清元数据水印 | 1. [mode_polish/guide.md](./mode_polish/guide.md)<br>2. [core/writing-rules.md](./core/writing-rules.md) | `core/audit_engine.py`（纯标准库） |
+| **路径 B：任意老师模板**（`mode_any_template`） | 老师给了表格型/章节型 `.docx`、PDF 任务书、`.md`/`.tex` 骨架或口头评分要求 + 项目素材 | 1. [mode_any_template/template-adaptation.md](./mode_any_template/template-adaptation.md)<br>2. [core/writing-rules.md](./core/writing-rules.md) | `mode_any_template/docx_primitives.py`（按需 `python-docx`）+ `core/audit_engine.py` + `core/word_com_check.ps1` |
+| **路径 C：标准学术预设**（`presets/standard-academic-docx`） | 老师未给特定模板，或要求按内置高校《课程报告》标准模板产出 2/3/4/5 节正式 `.docx` | 1. [presets/standard-academic-docx/writing-skeleton.md](./presets/standard-academic-docx/writing-skeleton.md)<br>2. [presets/standard-academic-docx/format-spec.md](./presets/standard-academic-docx/format-spec.md)<br>3. [core/writing-rules.md](./core/writing-rules.md) | `presets/standard-academic-docx/scripts/build_report.py`（首选 JSON 原生构建，纯标准库）或 `prepare_report.py` + `check_report.py` + `core/word_com_check.ps1` |
 
-按下面顺序选择，**优先用原生 OOXML 构建器（路径 A1）**，其次用预处理脚本（路径 A2）：
+---
 
-| 路径 | 适用场景 | 做法 |
-|---|---|---|
-| **A1. JSON 原生构建（首选）** | 从零撰写完整报告，要求标题自动编号、图表公式算法域题注、正文 `Ctrl+Click` 交叉引用、原生尾注参考文献一次到位 | ① 编写结构化 JSON（参考 `examples/sample-report.json`）；② 跑 `scripts/build_report.py` 直接基于模板生成完整 `.docx`；③ 跑 `render_check.ps1 -UpdateFields` 刷新真实页码与全部域 |
-| **A2. 模板预处理后手工编辑** | 已有成品内容，或希望在 Word 里手工填写正文 | ① 跑 `scripts/prepare_report.py` 清除红字/批注并替换 7 处封面与页眉占位符；② 人工删示例图表/定理/算法框并填正文 |
-| **B. 从头生成** | 拿不到模板资产，或仅需纯内容草稿 | 用 Word / OOXML 能力新建 `.docx`，逐项按 `references/format-spec.md` 设置页面、样式、多级列表、域与尾注 |
+## 共享内核速查（`core/`，纯 Python 3 标准库零依赖）
 
-#### 路径 A1：原生 OOXML 构建（推荐）
+| 模块 | 职责 |
+| --- | --- |
+| `core/writing-rules.md` | 唯一真源：语义保真铁律、四层 AI 特征图谱、保留边界、建表判据与 5 组正反改写范例 |
+| `core/inline_parser.py` | 唯一行内词法解析器：`[@fig/tbl/code/alg/eq/sec/cite/citesubj:...]`、`**粗体**`、`*斜体*`、`^{上标}`、`_{下标}`、`\~`/`\^`/`\*` 转义（免疫 `5.64~5.84GB`、`F01~F20`、`a * b + c * d`、`x ^ y ^ z`、`x**2 + y**2`） |
+| `core/png_cleaner.py` | 纯标准库字节级剥离 PNG 绘图软件元数据（`Matplotlib`/`Graphviz`/`Mermaid` 等），保留 `pHYs` DPI 与合法文本块 |
+| `core/audit_engine.py` | `audit` 通用反水印/标点/文风/原生域体检；`clean-meta` 无损清理 `docProps/{core,app,custom}.xml` 与 PNG 元数据 |
+| `core/word_com_check.ps1` | Windows 本机 Word COM 刷域、渲染检查与中英文域报错（`错误!`/`错误！`/`Error!`）拦截，支持 `-Mode standard\|generic` 与 `-ExpectSections 0` 自适应 |
+
+---
+
+## 统一交付门禁
+
+### 路径 A / B 交付前必跑
 
 ```bash
-python scripts/build_report.py report.json --out 输出.docx
+# 1. 若交付 .docx 且需清水印（零版式改动）
+python core/audit_engine.py clean-meta "<初稿.docx>" -o "<终稿.docx>" --author "<真实姓名>"
+# 2. Windows 本机 Word COM 刷域并检零报错（未装 Word 自动跳过返回 0）
+powershell -ExecutionPolicy Bypass -File core/word_com_check.ps1 -Path "<终稿.docx>" -Mode generic -UpdateFields
+# 3. 终稿全项体检（0 FAIL，逐条核查 WARN）
+python core/audit_engine.py audit "<终稿路径>" --profile auto --final
 ```
 
-`build_report.py` 以 `assets/course-report-template.docx` 为底稿，只依赖 Python 3 标准库（装有 Pillow 时自动剥离图片软件元数据），直接生成全部 Word 底层原生物件：
-
-- **封面**：原位跨 run 替换全部 7 处占位符（`title`、`date`、`name`、`student_id`、`college`、`major`、`grade`），完整保留 5×2 浮动信息表、单元格底边线与内嵌方正大黑简体；可选 `logo_path` 替换校徽；多人小组总稿长学号自动微调字号与值列宽（同时保持水平居中），也支持显式指定 `cover.student_id_pt` 与 `cover.table_value_col_cm`
-- **灵活分节模式**：默认 `mode: "full"`（5 节完整版）；当 `abstract_en` 与 `keywords_en` 均为空时自动跳过英文摘要页；支持 `mode: "light"`（2 节：封面 + 正文从第 1 页起，适合轻量课程报告或个人分工报告）及细粒度开关 `include_abstract`、`include_toc`、`include_references` 自由组合 2/3/4/5 节
-- **标题多级联动**：套用模板内置 `heading 1/2/3`（挂接 `numId=1`，`第%1章` / `%1.%2` / `%1.%2.%3`），自动在导航窗格联动，并给被引用的标题附加独立 `_Ref` 书签（与 `_Toc` 分离，防止更新目录冲坏交叉引用）
-- **重启多级分条列表**：每个 `list` / `numbered_list` 块动态分配独立 `<w:num>` + `<w:startOverride val="1"/>`，支持 `1.` → `（1）` → `（a）` 三级不串号
-- **原生自动目录**：生成 `TOC \o "1-3" \h \z \u` 域及 `HYPERLINK` + `PAGEREF` 缓存条目
-- **原生题注域**：图（下方）、表（上方）、算法（上方）、公式（同行右侧全角括号）均用 `STYLEREF 1 \s` + 不换行连字符 + `SEQ 图/表/代码/公式 \* ARABIC \s 1` + 隐藏 `_Ref` 书签；图/表/算法题注统一宋体五号（10.5 pt）加粗居中
-- **正文 `Ctrl+Click` 交叉引用**：在正文/表格/列表文本中写行内标记，自动编译为 `{ REF _Ref... \h \* MERGEFORMAT }`（`sec` 用 `\w \h` 保留完整章节号），黑色常规字体、支持 `Ctrl+Click` 跳转与 `F9` 全文重算：
-  - `[@fig:id]` → `图2-1`
-  - `[@tbl:id]` → `表2-1`
-  - `[@alg:id]` → `算法3-1`
-  - `[@eq:id]` → `公式2-1`
-  - `[@sec:id]` → `第2章` / `2.1` / `2.1.1`
-- **原生尾注参考文献**：在 JSON `references` 字典中登记条目，正文用行内标记引用，按首次出现顺序自动写入 `word/endnotes.xml`（节末尾 `sectEnd`、阿拉伯数字 `decimal`、无分隔横线、五号宋体 1.5 倍行距两端对齐悬挂 2 字符）：
-  - `[@cite:k1]` → 首次插原生 `endnoteReference` 并套 `_Ref` 书签，重复引用自动输出 `{ NOTEREF _Ref... \h }`（支持 `Ctrl+Click` 跳转）
-  - `[@cite:k1,k2]` → `[1,2]`；`[@cite:k1,k2,k3]`（3 篇及以上连续编号）→ `[1-3]`（中间尾注通过 `<w:vanish/>` 隐藏，正文仍保留完整尾注锚点）
-  - `[@citesubj:k1]` → 作主语引用（如“文献`[@citesubj:k1]`提出……”），保持基线平齐不上标
-- **行内排版**：支持 `**粗体**`、`*斜体*`、`^上标^`、`~短变量下标~`、无歧义显式上下标 `^{...}` / `_{...}` 与字面转义 `\~` / `\^`；收窄 `~` 规则避免误吞 `F01~F20`、`5.64~5.84` 等范围写法（中文数值范围仍推荐优先写全角 `～`）
-- **三线式算法框**：2×1 表格（上下与行间 1.5 磅、无竖线、五号 10.5 pt 代码）+ 每框重启 `1:` 自动行号
-- **自动更新域与反水印**：写入 `<w:updateFields w:val="true"/>`，清除模板批注/修订与 WPS 工具属性
-
-#### 路径 A2：模板预处理（手写正文时用）
+### 路径 C（标准学术预设）交付前必跑
 
 ```bash
-python scripts/prepare_report.py assets/course-report-template.docx 输出.docx \
-    --course "数据库课程报告" \
-    --title "基于索引优化的关系数据库查询性能分析" \
-    --date "2026年12月" \
-    --name "张明" --student-id "202300000001" \
-    --college "计算机科学与技术学院" --major "计算机科学与技术" --grade "2023级"
+# 1. JSON 原生构建（支持 full 5 节 / light 2 节 / include_abstract|toc|references 自由组合）
+python presets/standard-academic-docx/scripts/build_report.py report.json --out "<终稿.docx>"
+# 2. Windows 本机 Word COM 刷新目录与全部域并核验版面（-ExpectSections 0 自动适配 2~5 节）
+powershell -ExecutionPolicy Bypass -File core/word_com_check.ps1 -Path "<终稿.docx>" -Mode standard -UpdateFields
+# 3. 81+ 项专项版式、反水印与轻量文风自检（0 FAIL，逐条复核 WARN）
+python presets/standard-academic-docx/scripts/check_report.py "<终稿.docx>"
 ```
-
-预处理脚本自动执行：标题样式契约前置校验 → 删红字说明与批注/修订及正文锚点 → 替换页眉与 7 处封面占位符 → 统一题注为宋体五号加粗居中并补“与下段同页” → 补全标题缩进与 1.5 倍行距 → 补齐正文小四 12 pt → 写入 `updateFields=true` 并清理文档历史作者。仍需人工删除模板里的示例插图/表格/定理/算法框。
-
-### 第 3 步：写内容
-
-按照 `references/writing-guide.md` 的章节骨架与写作要点组织正文：
-
-- 中文摘要控制在 300–500 字，覆盖背景目的、方法、结果与结论；关键词 3–5 个、无缩进；英文摘要与中文平实一一对应（避免 *delve/underscore/pivotal* 等英文 AI 腔），英文关键词实词首字母大写
-- 参考文献不少于 10 篇，其中英文文献 ≥ 50%，按 GB/T 7714 格式规范书写
-- 所有图表公式算法均须在正文中用交叉引用（`[@fig:]` 等）提及，**禁止写“如上图/如下图/如下表”**
-- 写作与润色全程遵守 `references/writing-guide.md` 末节「反 AI 味与实操一致性自查」：**语义保真优先于去痕迹**，控制括注密度与机械套话，同时避免过度拆句形成“电报碎句腔”
-
-### 第 4 步：套格式
-
-按 `references/format-spec.md` 执行。核心三条：
-
-1. **正文**：宋体小四（12 pt）、1.5 倍行距、两端对齐、首行缩进 2 字符
-2. **题注**：图题注在图**下方**、表题注在表**上方**、算法题注在算法框**上方**；统一为**宋体**五号（10.5 pt）+ **加粗** + **居中** + **不缩进**
-3. **分节**：默认 5 节结构（封面、摘要、目录、正文与参考文献、末节承载 `sectEnd` 尾注/可选致谢），每章与参考文献均段前分页；轻量课程报告或个人分报告可设 `"mode": "light"` 生成 2 节（封面 + 正文）或用 `include_*` 开关按需增减节
-
-### 第 5 步：交付前自检
-
-**三级检查，先刷新域再验证。**
-
-**① 渲染刷新 + 排版实测（Windows 装有 Microsoft Word 时必跑）**
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/render_check.ps1 -Path 输出.docx -UpdateFields
-```
-
-带 `-UpdateFields` 时调用 Word COM 全文刷新目录（`TablesOfContents.Update()`）和全部故事流域（`STYLEREF`、`SEQ`、`REF`、`NOTEREF`、`PAGEREF`），重排分页并写回真实页码；同时实测：
-
-- 封面是否恰好 1 页、无页码、且呈 `题目 → 信息表 → 日期` 自上而下顺序
-- 有无空白页
-- 普通表格是否被分页切断
-- 图与题注是否被拆到两页
-- 有无“错误！”字样的域错误（交叉引用失效、书签丢失、目录未更新）
-
-加 `-Pdf 预览.pdf` 可同时导出 PDF 供肉眼复核；未装 Word 时脚本提示并安全返回 0。
-
-**② XML 级自检（必做，秒级）**
-
-```bash
-python scripts/check_report.py 输出.docx [--mode auto|full|light]
-```
-
-逐项核对 14 组检查（共 81 项，自动适配 2/3/4/5 节版式且始终排除封面节误采样）：文件部件、页面与分节、页码与页眉、摘要与关键词、正文格式（严格区分摘要节与正文节）、标题（含 1.5 倍行距与缩进）、多级列表（检查 `lvl/pPr/ind` 实值）、目录、题注（含宋体字体与文本框检查）、表格与域（区分普通数据表 0.5 磅 6 边与三线算法表）、参考文献与交叉引用（书签存在性、`\h` 跳转开关、尾注 `sectEnd`/`decimal`/去横线/≥10篇/英文≥50%/悬挂缩进、禁词“如上图/如下图”）、结构完整性、残留清理（含封面表内全部 7 处占位符）、元数据与工具残留（含正文盘古之白与疑似误触发异常下标检测），以及**文风与表达自查**（电报碎句比例、高密/套娃括注、中文正文标点混用、中文 AI 高频套话与英文摘要重灾词——均仅作 `WARN` 提示供人工复核，不设 `FAIL`）。**退出码 0 = 无 FAIL；FAIL 必须修掉再交付**。
-
-**③ 人工确认**
-
-- 图由专业工具绘制后插入，遵循“图只画拓扑，说明全归正文”，清晰无截断；公式用 Word 公式编辑器输入（不贴图）
-- 表格尽量不跨页；超长跨页表已启用“重复标题行”；无“把两句话硬拆成表格”的过度表格化
-- 摘要、绪论、结束语内容充实、无空泛套话；已按 `writing-guide.md` 核对语义保真、括注密度与文码一致
 
 ---
 
-## 格式速查
+## 交付清单
 
-完整规范见 `references/format-spec.md`。以下是最高频项：
-
-### 页面与分节
-
-| 节 | 内容 | 上下边距 | 左右边距 | 页眉 | 页码 |
-|---|---|---|---|---|---|
-| 1 | 封面 | 2.54 cm | 3.17 cm | 无 | 无 |
-| 2 | 中文摘要 + ABSTRACT | 2.54 cm | 3.17 cm | 无（空页眉） | 无 |
-| 3 | 目录 | 2.54 cm | 3.17 cm | 无 | 罗马数字 I、II、III（起始 1） |
-| 4 | 正文各章 + 参考文献 | **2.5 cm** | **3.0 cm** | 有（“课程名课程报告”居中，宋体五号 10.5 pt，0.75 磅下框线） | 阿拉伯数字，从 1 开始 |
-| 5 | 末节（承载 `sectEnd` 尾注 / 可选致谢） | 2.54 cm（有致谢时 2.5 cm） | 3.17 cm（有致谢时 3.0 cm） | 继承（有致谢时） | 继承 |
-
-纸张 A4 纵向；页眉距边界 1.5 cm，页脚距边界 1.75 cm。
-
-### 字体与字号
-
-| 用途 | 字体 | 字号 | 加粗 |
-|---|---|---|---|
-| 正文、摘要正文 | 宋体 | 小四 12 pt | 否 |
-| 英文摘要 | Times New Roman | 小四 12 pt | 否 |
-| 一级标题（章） | 黑体 | 三号 16 pt | 是 |
-| 二级标题（节） | 黑体 | 14 pt | 是 |
-| 三级标题（小节） | 黑体 | 小四 12 pt | 是 |
-| 图/表/算法题注 | **宋体**（覆盖模板 `caption` 样式的黑体 10 pt） | 五号 10.5 pt | **一律加粗**；居中、不缩进 |
-| 表内文字 | 宋体 | 五号 10.5 pt | 否（表头可加粗） |
-| 算法框内代码 | 宋体 / Times New Roman | 五号 10.5 pt | 关键字加粗、变量斜体 |
-| 参考文献条目 | 宋体 / Times New Roman | 五号 10.5 pt | 否 |
-| 摘要/目录/参考文献大标题 | 黑体（ABSTRACT 用 TNR） | 18 pt | 是 |
-| 封面“课程报告” | 方正大黑简体（已内嵌） | 62 pt | 否 |
-
-### 封面版式（已固化在模板里）
-
-自上而下依次为：学校 Logo（10.0×6.0 cm） → “课程报告”（方正大黑简体 62 pt） → 题目行（`题目：{{REPORT_TITLE}}`，宋体 16 pt 加粗居中） → **5×2 浮动信息表**（整表无框线，仅第 2 列单元格底边线 0.5 磅；标签楷体 16 pt 加粗，值宋体 14 pt 加粗，含 `{{NAME}}`/`{{STUDENT_ID}}`/`{{COLLEGE}}`/`{{MAJOR}}`/`{{GRADE}}`） → 日期行（`{{DATE}}`，楷体 16 pt 加粗居中）。
-
-**封面节不得有页脚引用和 `pgNumType`**；不要给信息表填写文字加下划线 `U`（会与单元格底边线叠成双线）。
-
-### 标题格式
-
-| 层级 | 编号 | 对齐 | 段前 | 段后 | 行距 | 悬挂缩进 | 分页 |
-|---|---|---|---|---|---|---|---|
-| 一级（章） | 第X章 | 居中 | 12.45 pt | 7.8 pt | **1.5 倍** | 643 dxa（2 字符） | **段前分页** |
-| 二级（节） | X.X | 左 | 7.8 pt | 7.8 pt | **1.5 倍** | 1124 dxa（4 字符） | 不分页 |
-| 三级（小节） | X.X.X | 左 | 7.8 pt | 7.8 pt | **1.5 倍** | 964 dxa（4 字符） | 不分页 |
-| 参考文献（无编号） | — | 居中 | 12.45 pt | 7.8 pt | **1.5 倍** | 无 | **段前分页** |
-
----
-
-## 兼容性与维护须知
-
-- **零第三方依赖**：`build_report.py`、`prepare_report.py`、`check_report.py` 仅用 Python 3 标准库（`Pillow` 为可选，用于剥离图片软件标签）；`render_check.ps1` 依赖 Windows + Microsoft Word，未装 Word 时安全退出 0。
-- **字体已内嵌**：方正大黑简体随模板内嵌（`word/fonts/font_course_title.odttf`）。
-- **五个关键避坑点**：
-  1. 删 `comments.xml` 必须同时剥离正文 `commentRangeStart`/`commentRangeEnd`/`commentReference` 锚点，否则 Word 报损坏。
-  2. 任何表格单元格 `w:tc` 至少保留一个 `w:p`；封面撑版的 22 个空段落不得误删。
-  3. 样式一律按内置 `w:name` 与 `outlineLvl` 识别，不写死 `styleId`；字体字号取有效值（run → `pPr/rPr` → 样式 → `docDefaults`）。
-  4. `numbering.xml` 中所有 `<w:abstractNum>` 必须排在 `<w:num>` 之前；标题若被 `REF` 引用必须挂独立 `_Ref` 书签而非复用 `_Toc`（否则 Word 更新目录会重写 `_Toc` 导致断链）。
-  5. `endnotes.xml` 的分隔符 `id` 须与 `settings.xml` 同步（统一用 `-1`/`0`，用户尾注从 `1` 起），`settings.xml` 的 `<w:updateFields w:val="true"/>` 须插在 `footnotePr`/`endnotePr`/`compat` 之前。
-
-> **已知非标准字段**：frontmatter 里的 `agent_created: true` 是本地平台约定，发布到校验严格的平台时删除该行即可。
-
----
-
-## 参考文件
-
-- `references/format-spec.md` —— 完整格式规范（20 节，与学校原版模板及 23 条批注逐项校准）
-- `references/writing-guide.md` —— 章节骨架、摘要/文献要求与写作要点
-- `assets/course-report-template.docx` —— 脱敏后的主模板（含 7 处占位符、5 节版式、内嵌字体）
-- `examples/sample-report.json` —— 演示 `build_report.py` 完整语法的通用示例配置
-- `scripts/build_report.py` —— JSON → 原生 OOXML 课程报告构建器（首选）
-- `scripts/prepare_report.py` —— 模板预处理脚本（手改模式）
-- `scripts/check_report.py` —— XML 级 14 组（81 项）格式、引用、反水印与轻量文风自检（支持 `--mode auto|full|light`）
-- `scripts/render_check.ps1` —— Word COM 渲染实测与 `-UpdateFields` 域刷新脚本
+- [ ] 所有代码、命令、运行输出、实验数据与文献均来自真实素材，无虚构数字或被篡改的限定词。
+- [ ] `.docx` 图/表/代码/算法/公式均使用原生 `SEQ` 题注域与 `REF \h` 交叉引用（零手写死编号、零断链、零中英文域报错）。
+- [ ] 已清理 `docProps` 生成工具/旧作者水印与 PNG 绘图软件元数据；终稿体检 **0 FAIL**，全部 `WARN` 已结合语境复核。

@@ -1,34 +1,28 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""课程报告模板预处理：把模板变成一份可直接填内容的"干净起点"
+"""课程报告模板预处理（v2.0，标准学术预设）：把模板变成一份可直接填内容的"干净起点"
 
 用法:
-    python prepare_report.py 源模板.docx 输出.docx --course "数据库课程报告" \
-        --title "基于关系型数据库的系统设计" --date "2026年12月" \
+    python presets/standard-academic-docx/scripts/prepare_report.py 源模板.docx 输出.docx \
+        --course "数据库课程报告" --title "基于关系型数据库的系统设计" --date "2026年12月" \
         --name "张三" --student-id "202400000001" \
         --college "软件学院" --major "软件工程" --grade "2024级"
 
-它会自动完成：
-    1. 删除所有红色（FF0000）说明文字，并清掉因此变空的段落
-    2. 删除批注部件（comments*.xml / people.xml）及正文批注锚点
-    3. 接受所有修订（展开 w:ins，丢弃 w:del / *Change）
-    4. 把页眉里的 XXXXXXX课程报告 替换为 --course 指定的课程名，并补齐西文字体 Times New Roman
-    5. 原位替换封面 7 处占位符（{{REPORT_TITLE}} / {{DATE}} / {{NAME}} / {{STUDENT_ID}} /
-       {{COLLEGE}} / {{MAJOR}} / {{GRADE}}），不破坏浮动信息表结构
-    6. 统一题注格式：图/表/算法题注一律宋体五号（10.5pt）、居中、加粗、不缩进；
-       表与算法题注设"与下段同页"，图题注不设
-    7. 给紧邻图题注的图片段落补上"与下段同页"
-    8. 给缺缩进或段距的标题补上规范悬挂缩进与段前/段后 0.5 行（如模板中漏设的"数学方面"）
-    9. 给无样式的长正文段落补齐小四 12pt / 宋体
-   10. 清理文档属性中的历史作者与工具残留，写入 <w:updateFields w:val="true"/>
-
-源文件永远只读，输出写到新路径。只依赖 Python 3 标准库。
+只依赖 Python 3 标准库，同步清理 docProps/{core,app,custom}.xml 水印。
 """
 
-import sys
 import re
+import sys
 import zipfile
 import xml.etree.ElementTree as ET
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+SKILL_ROOT = SCRIPT_DIR.parents[2]
+if str(SKILL_ROOT) not in sys.path:
+    sys.path.insert(0, str(SKILL_ROOT))
+
+from core.audit_engine import clean_app_xml, clean_custom_xml  # noqa: E402
 
 W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
 R = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
@@ -52,9 +46,7 @@ COVER_PLACEHOLDERS = {
     'grade': '{{GRADE}}',
 }
 
-# 标题悬挂缩进：(left, hanging, hangingChars)
 HEADING_IND = {0: (643, 643, 200), 1: (1124, 1124, 400), 2: (964, 964, 400)}
-# 二/三级标题段距（0.5 行 = 156 缇，行距继承样式的 1.5 倍）
 HEADING_SPACING = {
     0: {'before': '249', 'beforeLines': '80', 'after': '156', 'afterLines': '50',
         'line': '360', 'lineRule': 'auto'},
@@ -62,7 +54,6 @@ HEADING_SPACING = {
     2: {'before': '156', 'beforeLines': '50', 'after': '156', 'afterLines': '50'},
 }
 
-# CT_PPr / CT_RPr 子元素顺序（ECMA-376）
 PPR_ORDER = ['pStyle', 'keepNext', 'keepLines', 'pageBreakBefore', 'framePr',
              'widowControl', 'numPr', 'suppressLineNumbers', 'pBdr', 'shd',
              'tabs', 'suppressAutoHyphens', 'kinsoku', 'wordWrap',
@@ -233,7 +224,6 @@ def has_figure(p):
 
 
 def set_caption_font(rPr):
-    """显式覆写题注字体为宋体 + Times New Roman，字号五号 10.5pt，加粗。"""
     rf = rPr.find(q('rFonts'))
     if rf is None:
         rf = ordered_insert(rPr, ET.Element(q('rFonts')), RPR_ORDER)
@@ -249,9 +239,7 @@ def set_caption_font(rPr):
     set_child(rPr, q('szCs'), {'val': str(SZ_CAPTION)}, RPR_ORDER)
 
 
-# ---------------------------------------------------------------- 样式索引与前置校验
 def load_style_index(z):
-    """按 w:name 内置名解析样式索引，彻底不依赖 styleId 编号。"""
     by_name, outline, num_ids = {}, {}, {}
     if 'word/styles.xml' not in z.namelist():
         return by_name, outline, num_ids
@@ -283,7 +271,6 @@ def load_style_index(z):
 
 
 def assert_heading_contract(by_name, outline, num_ids, force=False):
-    """按内置名 + outlineLvl + numPr 校验标题样式契约（不硬编码 styleId）。"""
     errors = []
     for idx, name in enumerate(('heading 1', 'heading 2', 'heading 3')):
         sid = by_name.get(name)
@@ -307,7 +294,6 @@ def assert_heading_contract(by_name, outline, num_ids, force=False):
     sys.exit(1)
 
 
-# ---------------------------------------------------------------- 各个处理步骤
 def is_last_para_in_cell(p, pm):
     node = pm.get(p)
     while node is not None and node.tag not in (q('tc'), q('txbxContent')):
@@ -461,7 +447,6 @@ def fill_cover_placeholders(root, cover_vals, stats):
 
 
 def unify_captions(root, stats, caption_sid=None):
-    """图/表/算法题注统一：宋体五号 10.5pt、居中、加粗、不缩进；keepNext 按类型设置。"""
     for p in root.iter(q('p')):
         pPr = p.find(q('pPr'))
         if pPr is None:
@@ -515,7 +500,6 @@ def fix_image_keepnext(root, stats):
 
 
 def fix_heading_layout(root, outline, num_ids, stats):
-    """补齐标题悬挂缩进与段前/段后 0.5 行（行距继承样式 1.5 倍）。"""
     for p in root.iter(q('p')):
         pPr = p.find(q('pPr'))
         if pPr is None:
@@ -538,7 +522,6 @@ def fix_heading_layout(root, outline, num_ids, stats):
         if (para_num or num_ids.get(sid) or '') == '0':
             continue
 
-        # 补段前/段后间距（原模板"数学方面"缺失 spacing）
         if pPr.find(q('spacing')) is None and lvl in HEADING_SPACING:
             set_child(pPr, q('spacing'), HEADING_SPACING[lvl], PPR_ORDER)
             stats['heading_sp_fixed'] += 1
@@ -640,7 +623,6 @@ def fix_content_types(raw, part_names):
 
 
 def normalize_toc_styles(raw_styles):
-    """为 toc 1/2/3 样式补齐 1.5 倍行距与小四 12pt 宋体，确保 Word 更新目录后不丢失行距和字号。"""
     root = load(raw_styles)
     p_order = {q(t): i for i, t in enumerate(PPR_ORDER)}
     r_order = {q(t): i for i, t in enumerate(RPR_ORDER)}
@@ -728,6 +710,10 @@ def prepare(src, dst, course, title=None, date=None, name=None, student_id=None,
         if 'docProps/core.xml' in names:
             replace['docProps/core.xml'] = clean_core_props(
                 z.read('docProps/core.xml'), author=name or '', title=title or '')
+        if 'docProps/app.xml' in names:
+            replace['docProps/app.xml'], _ = clean_app_xml(z.read('docProps/app.xml'))
+        if 'docProps/custom.xml' in names:
+            replace['docProps/custom.xml'], _ = clean_custom_xml(z.read('docProps/custom.xml'))
 
         if not keep_samples:
             drop.update(strip_comments(names, drop))
@@ -771,8 +757,6 @@ def prepare(src, dst, course, title=None, date=None, name=None, student_id=None,
                 if not stats['cover_replaced'].get(key)]
         if left:
             print('\n注意：以下封面占位符仍留在文档里，交付前需替换：%s' % '、'.join(left))
-        print('\n提示：如需一键写入完整正文、自动编号标题、题注域、交叉引用与尾注参考文献，')
-        print('      可直接使用 scripts/build_report.py 从 JSON 构建。')
     return stats
 
 
@@ -799,7 +783,7 @@ def main():
     force = '--force' in args
     args = [a for a in args if a not in ('--keepsamples', '--force')]
 
-    course = take_opt(args, '--course', HDR_PLACEHOLDER)
+    course = take_opt(args, '--course')
     title = take_opt(args, '--title')
     date = take_opt(args, '--date')
     name = take_opt(args, '--name')
@@ -808,9 +792,12 @@ def main():
     major = take_opt(args, '--major')
     grade = take_opt(args, '--grade')
 
-    if len(args) != 2:
-        print(__doc__)
+    if len(args) != 2 or not course:
+        print('用法：python prepare_report.py 源模板.docx 输出.docx --course "课程名" '
+              '[--title "题目"] [--date "日期"] [--name "姓名"] [--student-id "学号"] '
+              '[--college "学院"] [--major "专业"] [--grade "年级"] [--keepsamples] [--force]')
         sys.exit(2)
+
     prepare(args[0], args[1], course, title=title, date=date, name=name,
             student_id=student_id, college=college, major=major, grade=grade,
             keep_samples=keep_samples, force=force)

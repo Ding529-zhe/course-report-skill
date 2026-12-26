@@ -1,21 +1,39 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""课程报告 / 毕业论文 .docx 格式、反水印与轻量文风自检（v1.5）
+"""课程报告 / 毕业论文 .docx 专项格式、反水印与轻量文风自检（v2.0，标准学术预设）
 
 用法:
-    python check_report.py 报告.docx [--mode auto|full|light]
+    python presets/standard-academic-docx/scripts/check_report.py 报告.docx [--mode auto|full|light]
 
-只依赖 Python 3 标准库（zipfile + xml.etree）。
+只依赖 Python 3 标准库（zipfile + xml.etree），直接复用共享内核 core/audit_engine.py
+执行反水印、PNG 绘图库元数据、Markdown/反引号泄漏、盘古之白与全量文风体检（解决 FB-009 / FB-010）。
 输出 PASS / WARN / FAIL 三类结果，退出码：0 = 无 FAIL；1 = 存在 FAIL。
 """
 
 import argparse
-import sys
 import os
 import re
-import struct
+import sys
 import zipfile
 import xml.etree.ElementTree as ET
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+SKILL_ROOT = SCRIPT_DIR.parents[2]
+if str(SKILL_ROOT) not in sys.path:
+    sys.path.insert(0, str(SKILL_ROOT))
+
+from core.audit_engine import (  # noqa: E402
+    LEAD_PREFIX_RE,
+    VAGUE_REF_RE,
+    _docx_is_mono_code,
+    audit_style_signals,
+    audit_zh_pangu,
+    scan_docx_metadata_watermarks,
+    scan_docx_png_watermarks,
+    scan_invisible_chars,
+    scan_placeholders_and_md,
+)
 
 W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
 MC = '{http://schemas.openxmlformats.org/markup-compatibility/2006}'
@@ -71,69 +89,7 @@ TOC_IND_LEFT = {1: 0, 2: 420, 3: 840}
 TOC_NAME_RE = re.compile(r'^toc\s*([123])$', re.I)
 TOC_L1_NUM_RE = re.compile(r'^第\s*\d+\s*章')
 
-META_WATERMARK_RE = re.compile(
-    r'(模板生成|python-docx|pandoc|typora|chatgpt|claude|deepseek|kimi|gemini|ai\s*生成|lab-report)',
-    re.I,
-)
-PNG_TOOL_RE = re.compile(
-    r'(matplotlib|graphviz|mermaid|pillow|python|dall-e|midjourney)',
-    re.I,
-)
-INVISIBLE_CHARS = {
-    '\u200b': 'U+200B', '\u200c': 'U+200C', '\u200d': 'U+200D',
-    '\ufeff': 'U+FEFF', '\u202f': 'U+202F', '\u2060': 'U+2060',
-}
-PROMPT_LEAK_RE = re.compile(r'(【写作提示】|【待补】|\[(?:FIX|EXT|REF)(?:-\d+)?\]|\bTODO\b)')
-MD_SYNTAX_RE = re.compile(r'(\*\*[^*\n]{2,40}\*\*|^\s*#{1,4}\s+\S)', re.M)
-FORBIDDEN_FIG_PHRASE_RE = re.compile(r'(如上图|如下图|见上图|见下图)')
 REF_FIELD_RE = re.compile(r'\b(REF|NOTEREF)\s+([A-Za-z0-9_]+)(.*)')
-
-# 文风与排版轻量自检正则（仅触发 WARN 提示人工复核，绝不设为 FAIL）
-PANGU_L_SPACED_RE = re.compile(r'[\u4e00-\u9fff][ \t]+(?:[A-Za-z]{2,}|\d+)')
-PANGU_R_SPACED_RE = re.compile(r'(?:[A-Za-z]{2,}|\d+)[ \t]+[\u4e00-\u9fff]')
-PANGU_L_TIGHT_RE = re.compile(r'[\u4e00-\u9fff](?:[A-Za-z]{2,}|\d+)')
-PANGU_R_TIGHT_RE = re.compile(r'(?:[A-Za-z]{2,}|\d+)[\u4e00-\u9fff]')
-LEAD_ITEM_PREFIX_RE = re.compile(
-    r'^(?:(?:定义|定理|引理|推论|例)\s*\d+(?:\.\d+)*|（?\d+）?\.?|[a-zA-Z]\.)[ \t]+'
-)
-PAREN_EXPL_RE = re.compile(r'（[^（）]{2,}）|\([^()]{3,}\)')
-NESTED_PAREN_RE = re.compile(r'（[^（）]*（|\([^()]*[\u4e00-\u9fff][^()]*\(')
-ZH_ASCII_PAREN_RE = re.compile(r'\([^()]*[\u4e00-\u9fff][^()]*\)')
-ELLIPSIS_ASCII_RE = re.compile(r'(?<!\.)\.{3}(?!\.)')
-SINGLE_EMDASH_RE = re.compile(r'(?<!—)—(?!—)')
-AI_ZH_CLICHE_RE = re.compile(
-    r'(?:值得注意的是|不可否认的是|综上所述|总而言之|毫不夸张地说|毋庸置疑|显而易见的是'
-    r'|这充分说明了|充分彰显了|彰显了|标志着[^，。；]{0,12}新时代|具有深远意义'
-    r'|底层逻辑|抓手|赋能|完全咬合|严丝合缝|机遇与挑战并存'
-    r'|为下一章奠定了(?:坚实)?基础|本(?:章|节)将首先介绍)'
-)
-AI_EN_STRONG_RE = re.compile(
-    r'\b(?:delve|delves|delving|underscore|underscores|underscoring|tapestry'
-    r'|pivotal|testament|showcase|showcases|showcasing|unparalleled|groundbreaking)\b',
-    re.I,
-)
-AI_EN_SOFT_RE = re.compile(
-    r'\b(?:intricate|foster|fosters|fostering|landscape|paramount'
-    r'|meticulous|meticulously|realm|seamlessly|transformative|revolutionize)\b',
-    re.I,
-)
-
-
-def scan_png_text(data):
-    if not data.startswith(b'\x89PNG\r\n\x1a\n'):
-        return []
-    hits = []
-    pos = 8
-    while pos + 8 <= len(data):
-        length = struct.unpack('>I', data[pos:pos + 4])[0]
-        ctype = data[pos + 4:pos + 8].decode('ascii', 'replace')
-        payload = data[pos + 8:pos + 8 + length]
-        if ctype in ('tEXt', 'iTXt'):
-            hits.append(payload.decode('utf-8', 'replace').replace('\x00', ': '))
-        elif ctype == 'zTXt':
-            hits.append(payload[:80].decode('latin1', 'replace'))
-        pos += 12 + length
-    return hits
 
 
 class Report:
@@ -152,6 +108,12 @@ class Report:
     def fail(self, g, n, d=''):
         self._add('FAIL', g, n, d)
 
+    def counts(self):
+        c = {'PASS': 0, 'WARN': 0, 'FAIL': 0}
+        for level, _, _, _ in self.rows:
+            c[level] = c.get(level, 0) + 1
+        return c
+
     def render(self):
         icon = {'PASS': '[PASS]', 'WARN': '[WARN]', 'FAIL': '[FAIL]'}
         group = None
@@ -163,13 +125,11 @@ class Report:
             if d:
                 line += '   ->  %s' % d
             print(line)
-        c = {}
-        for level, _, _, _ in self.rows:
-            c[level] = c.get(level, 0) + 1
-        fails = c.get('FAIL', 0)
+        c = self.counts()
+        fails = c['FAIL']
         print('\n' + '-' * 64)
         print('合计 %d 项：PASS %d  WARN %d  FAIL %d'
-              % (len(self.rows), c.get('PASS', 0), c.get('WARN', 0), fails))
+              % (len(self.rows), c['PASS'], c['WARN'], fails))
         if fails:
             print('存在未通过的硬性格式要求，请先修正 FAIL 项再交付。')
         else:
@@ -209,7 +169,6 @@ def ptext(p):
 
 
 def field_instrs(p):
-    """按 fldChar 嵌套栈提取段落内每条完整域指令（兼容 Word 拆分中文/西文 instrText 跑道）及 fldSimple。"""
     out = []
     stack = []
     for el in p.iter():
@@ -233,12 +192,10 @@ def field_instrs(p):
         elif el.tag == W + 'instrText':
             if stack and stack[-1]['in_instr']:
                 stack[-1]['parts'].append(el.text or '')
-    # 跨段域（如 TOC 域在首段 begin+separate、末段 end）：冲刷未闭合栈项
     for cur in stack:
         ins = re.sub(r'\s+', ' ', ''.join(cur['parts'])).strip()
         if ins:
             out.append(ins)
-    # 兜底：若存在孤立 instrText（无 fldChar）
     if not out:
         raw = re.sub(r'\s+', ' ', ''.join(t.text or '' for t in p.iter(W + 'instrText'))).strip()
         if raw:
@@ -269,7 +226,6 @@ def body_blocks(body):
 
 
 def iter_txbx_paragraphs(root):
-    """遍历文本框内段落，跳过 mc:Fallback 避免 AlternateContent 双重计数。"""
     out = []
 
     def walk(node):
@@ -287,7 +243,6 @@ def iter_txbx_paragraphs(root):
 
 
 def build_table_styles(z):
-    """读取 word/styles.xml 中表格样式的 tblBorders（含 basedOn 继承）。"""
     if 'word/styles.xml' not in z.namelist():
         return {}
     root = ET.fromstring(z.read('word/styles.xml'))
@@ -317,7 +272,6 @@ def build_table_styles(z):
 
 
 def eff_tbl_borders(tbl, tbl_styles):
-    """返回表格六条边的有效 (val, sz)，综合表样式与表格直设边框。"""
     ts = tbl.find(W + 'tblPr/' + W + 'tblStyle')
     merged = dict(tbl_styles.get(ts.get(W + 'val'), {})) if ts is not None else {}
     borders = tbl.find(W + 'tblPr/' + W + 'tblBorders')
@@ -442,7 +396,7 @@ def resolve_east_font(rpr):
         return ea
     th = rf.get(W + 'eastAsiaTheme')
     if th in ('minorEastAsia', 'majorEastAsia'):
-        return '宋体'       # 本模板 theme1.xml Hans 均为宋体
+        return '宋体'
     return None
 
 
@@ -600,7 +554,6 @@ def toc_level(p, styles):
 
 
 def build_numbering(z):
-    """解析 numbering.xml（正确读取 w:lvl/w:pPr/w:ind 与 w:suff）。"""
     abstracts, num_map = {}, {}
     if 'word/numbering.xml' not in z.namelist():
         return abstracts, num_map
@@ -661,7 +614,6 @@ def is_figure_container(p):
 
 
 def is_algorithm_table(tbl):
-    """识别 2x1 三线式算法框（单元格左右无竖线 + 上下 1.5 磅单实线）。"""
     rows = tbl.findall(W + 'tr')
     if len(rows) != 2:
         return False
@@ -685,7 +637,6 @@ def is_algorithm_table(tbl):
 
 
 def split_sections(blocks):
-    """按 sectPr 边界将顶层段落分入各节：0封面 / 1..N 其余节。"""
     sec_ps, cur = [], []
     for el in blocks:
         if el.tag == W + 'p':
@@ -698,7 +649,6 @@ def split_sections(blocks):
 
 
 def classify_sections(sec_ps, styles):
-    """按节内实际内容智能识别封面/摘要/目录/正文/末节索引，支持 2/3/4/5 节且永不把封面混入正文。"""
     n = len(sec_ps)
     if n <= 1:
         return {'cover': None, 'abstract': None, 'toc': None, 'body': 0 if n == 1 else None, 'tail': None}
@@ -724,7 +674,6 @@ def classify_sections(sec_ps, styles):
             abs_idx = i
             continue
 
-        # 统计非「致谢」章节标题，区分正文节与致谢末节
         h_texts = [ptext(p).strip() for p in ps if heading_level(p, styles) is not None and ptext(p).strip()]
         non_ack_h = [t for t in h_texts if not re.match(r'^致\s*谢$', t)]
         if non_ack_h:
@@ -752,7 +701,6 @@ def classify_sections(sec_ps, styles):
 
 
 def scan_suspicious_subscripts(paragraphs):
-    """检测疑似因成对半角 ~ 范围符号误触发的异常下标（>12 字符、含中文标点或连续≥3 汉字）。"""
     hits = []
     cn_punct_re = re.compile(r'[，。、；：（）？！]')
     cn_run_re = re.compile(r'[\u4e00-\u9fff]{3,}')
@@ -821,7 +769,6 @@ def check(path, mode='auto'):
             sid_by_name[nm] = sid
     caption_sid = sid_by_name.get(CAPTION_STYLE_NAME)
 
-    # FB-003：按内容识别各节角色，正文采样始终排除封面节 sec_ps[0]
     sec_roles = classify_sections(sec_ps, styles)
     cover_idx = sec_roles['cover']
     abs_idx = sec_roles['abstract']
@@ -833,10 +780,12 @@ def check(path, mode='auto'):
     abstract_ps = sec_ps[abs_idx] if abs_idx is not None else []
     body_sec_ps = sec_ps[body_idx] if body_idx is not None else [p for p in direct_ps if p not in cover_ps]
 
-    # ------------------------------------------------ 1. 页面与分节
+    # ------------------------------------------------ 1. 页面与分节（FB-010 修复 4 节无摘要识别）
     sects = list(doc.iter(W + 'sectPr'))
     n = len(sects)
-    is_light = (mode == 'light') or (mode == 'auto' and n in (2, 3, 4) and (toc_idx is None or tail_idx is None))
+    is_light = (mode == 'light') or (
+        mode == 'auto' and n in (2, 3, 4) and (abs_idx is None or toc_idx is None or tail_idx is None)
+    )
     role_labels = []
     for i in range(n):
         if i == cover_idx:
@@ -907,7 +856,7 @@ def check(path, mode='auto'):
     else:
         r.warn('页面与分节', '页眉/页脚距边界 1.5cm / 1.75cm', '%d 个节不符' % dist_bad)
 
-    # ------------------------------------------------ 2. 页码与页眉（按实际识别的目录/正文节精准断言）
+    # ------------------------------------------------ 2. 页码与页眉
     if toc_idx is not None and toc_idx < n:
         p_toc = sects[toc_idx].find(W + 'pgNumType')
         if p_toc is not None and p_toc.get(W + 'fmt') == 'upperRoman' and ival(p_toc, 'start') == 1:
@@ -984,7 +933,7 @@ def check(path, mode='auto'):
     else:
         r.warn('页码与页眉', '页眉居中且带 0.75 磅下框线', '页眉中无文字')
 
-    # ------------------------------------------------ 3. 摘要与关键词（独立检查第 2 节）
+    # ------------------------------------------------ 3. 摘要与关键词
     zh_abs_text, en_abs_text = '', ''
     if abstract_ps:
         kw_zh_p, kw_en_p = None, None
@@ -1033,7 +982,7 @@ def check(path, mode='auto'):
             else:
                 r.ok('摘要与关键词', '英文关键词标点与格式')
 
-    # ------------------------------------------------ 4. 正文格式（仅取第 4 节正文，不再误伤摘要/关键词）
+    # ------------------------------------------------ 4. 正文格式
     para_ps = []
     for p in body_sec_ps:
         if heading_level(p, styles) is not None:
@@ -1046,7 +995,6 @@ def check(path, mode='auto'):
             continue
         if any(seq in instr_text(p) for seq in CAPTION_SEQS):
             continue
-        # 跳过带自动编号的列表段（如 1. / （1）），列表缩进规则不同于普通段
         pPr_c = pr(p)
         if pPr_c is not None and pPr_c.find(W + 'numPr') is not None:
             continue
@@ -1086,7 +1034,7 @@ def check(path, mode='auto'):
                    '%d/%d 段不符（如：%s…）'
                    % (len(bad_ind), len(para_ps), ptext(bad_ind[0]).strip()[:20]))
 
-    # ------------------------------------------------ 5. 标题（样式契约 + 实际排版含 1.5 倍行距）
+    # ------------------------------------------------ 5. 标题
     h_sid = {lvl: sid_by_name.get('heading %d' % (lvl + 1)) for lvl in HEADING_LEVELS}
     missing_h = [HEADING_NAMES[l] for l in HEADING_LEVELS if not h_sid[l]]
 
@@ -1205,7 +1153,7 @@ def check(path, mode='auto'):
         else:
             r.ok('标题', '无编号一级标题（参考文献/致谢）', '%d 处符合' % len(unnum_h))
 
-    # ------------------------------------------------ 6. 多级列表（修正后的 pPr/ind 与 suff 检查）
+    # ------------------------------------------------ 6. 多级列表
     h_num = [(lvl, to_int(styles[h_sid[lvl]].get('numPrId')))
              for lvl in HEADING_LEVELS if h_sid.get(lvl) and to_int(styles[h_sid[lvl]].get('numPrId'))]
     if not h_num:
@@ -1301,7 +1249,7 @@ def check(path, mode='auto'):
         tv(bad_tind, '目录条目缩进', '0 / 420 / 840')
         tv(bad_tline, '目录条目行距', '1.5 倍')
 
-    # ------------------------------------------------ 8. 题注（含字体检查 + 文本框组合图题注）
+    # ------------------------------------------------ 8. 题注
     all_cap_candidates = list(direct_ps) + iter_txbx_paragraphs(body)
     caps = [p for p in all_cap_candidates
             if caption_sid is not None and pstyle(p) == caption_sid and is_caption(p)]
@@ -1399,7 +1347,6 @@ def check(path, mode='auto'):
                 for s in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV')
             ):
                 bad_t += 1
-            # 检查表内有字单元格是否为五号 10.5pt
             for p in t.iter(W + 'p'):
                 if not ptext(p).strip():
                     continue
@@ -1449,7 +1396,7 @@ def check(path, mode='auto'):
         else:
             r.warn('表格与域', '%s题注使用自动编号域' % label, '未检出')
 
-    # ------------------------------------------------ 10. 参考文献与交叉引用（新增）
+    # ------------------------------------------------ 10. 参考文献与交叉引用
     bookmarks = {bm.get(W + 'name') for bm in doc.iter(W + 'bookmarkStart') if bm.get(W + 'name')}
     ref_total, ref_no_h, ref_broken = 0, 0, []
     for p in doc.iter(W + 'p'):
@@ -1477,16 +1424,15 @@ def check(path, mode='auto'):
             r.warn('参考文献与交叉引用', '交叉引用均带 \\h 开关（支持 Ctrl+Click 跳转）',
                    '%d/%d 处缺少 \\h' % (ref_no_h, ref_total))
 
-    # 禁写"如上图/如下图"
+    # FB-010：复用 core.audit_engine.VAGUE_REF_RE（同时覆盖 如上图/如下图/如上表/如下表）
     body_text_only = '\n'.join(ptext(p) for p in body_sec_ps)
-    forbid_hits = FORBIDDEN_FIG_PHRASE_RE.findall(body_text_only)
+    forbid_hits = VAGUE_REF_RE.findall(body_text_only)
     if forbid_hits:
-        r.warn('参考文献与交叉引用', '无“如上图/如下图”模糊引用（批注 16）',
+        r.warn('参考文献与交叉引用', '无“如上图/如下图/如上表/如下表”模糊引用（批注 16）',
                '检出 %d 处：%s' % (len(forbid_hits), '、'.join(sorted(set(forbid_hits)))))
     else:
-        r.ok('参考文献与交叉引用', '无“如上图/如下图”模糊引用（批注 16）')
+        r.ok('参考文献与交叉引用', '无“如上图/如下图/如上表/如下表”模糊引用（批注 16）')
 
-    # 原生尾注参考文献检查
     has_ref_heading = any(re.match(r'^参\s*考\s*文\s*献$', ptext(p).strip()) for p in doc.iter(W + 'p'))
     settings_root = ET.fromstring(z.read('word/settings.xml'))
     en_pos = settings_root.find(W + 'endnotePr/' + W + 'pos')
@@ -1587,7 +1533,7 @@ def check(path, mode='auto'):
     else:
         r.ok('结构完整性', '批注部件与正文锚点一致')
 
-    # ------------------------------------------------ 12. 残留清理（含封面表格内占位符！）
+    # ------------------------------------------------ 12. 残留清理
     red_runs = 0
     for p in doc.iter(W + 'p'):
         for r_el in p.findall(W + 'r'):
@@ -1618,61 +1564,51 @@ def check(path, mode='auto'):
     else:
         r.ok('残留清理', '没有修订痕迹残留')
 
-    # ------------------------------------------------ 13. 元数据与工具残留
-    meta_hits = []
-    for prop_part in ('docProps/core.xml', 'docProps/app.xml', 'docProps/custom.xml'):
-        if prop_part not in names:
-            continue
-        try:
-            proot = ET.fromstring(z.read(prop_part))
-            for el in proot.iter():
-                val = (el.text or '').strip()
-                if val and META_WATERMARK_RE.search(val):
-                    meta_hits.append('%s:%s=%r' % (prop_part.split('/')[-1], el.tag.split('}')[-1], val))
-        except ET.ParseError:
-            pass
+    # ------------------------------------------------ 13. 元数据与工具残留（复用 core/audit_engine.py，解决 FB-010）
+    meta_hits = scan_docx_metadata_watermarks(z)
     if meta_hits:
-        r.fail('元数据与工具残留', '文档属性不含生成工具水印', '；'.join(meta_hits))
+        r.fail('元数据与工具残留', '文档属性不含生成工具水印', '；'.join(meta_hits[:4]))
     else:
         r.ok('元数据与工具残留', '文档属性不含生成工具水印')
 
-    png_hits = []
-    for nm in names:
-        if nm.startswith('word/media/') and nm.lower().endswith('.png'):
-            for chunk in scan_png_text(z.read(nm)):
-                if PNG_TOOL_RE.search(chunk):
-                    png_hits.append('%s(%s)' % (nm.split('/')[-1], chunk[:48]))
+    png_hits = scan_docx_png_watermarks(z)
     if png_hits:
         r.warn('元数据与工具残留', '插图不含脚本绘图软件元数据', '；'.join(png_hits[:3]))
     else:
         r.ok('元数据与工具残留', '插图不含脚本绘图软件元数据')
 
     full_body = '\n'.join(ptext(p) for p in all_doc_ps)
-    inv_hits = [code for ch, code in INVISIBLE_CHARS.items() if ch in full_body]
+    inv_hits = scan_invisible_chars(full_body)
     if inv_hits:
-        r.fail('元数据与工具残留', '正文不含零宽/隐形 Unicode 水印字符', '检出 ' + ', '.join(inv_hits))
+        r.fail('元数据与工具残留', '正文不含零宽/隐形 Unicode 水印字符', '检出 ' + '、'.join(inv_hits))
     else:
         r.ok('元数据与工具残留', '正文不含零宽/隐形 Unicode 水印字符')
 
-    leak_hits = sorted(set(PROMPT_LEAK_RE.findall(full_body)))
-    md_hits = MD_SYNTAX_RE.findall(full_body)
-    if any(x in leak_hits for x in ('【写作提示】', '【待补】')):
-        r.fail('元数据与工具残留', '正文不含写作提示/工程标签或 Markdown 残留', '检出 ' + ', '.join(leak_hits))
-    elif leak_hits or md_hits:
+    non_code_lines = [
+        ('段%d' % idx, ptext(p))
+        for idx, p in enumerate(all_doc_ps, 1)
+        if ptext(p).strip() and not _docx_is_mono_code(p)
+    ]
+    pm_res = scan_placeholders_and_md(non_code_lines, is_docx=True)
+    hard_ph = [t for t in pm_res['ph_tags'] if t in ('【写作提示】', '【待补】') or t.startswith('[待补')]
+    if hard_ph:
+        r.fail('元数据与工具残留', '正文不含写作提示/工程标签或 Markdown 残留', '检出 ' + '、'.join(hard_ph[:4]))
+    elif pm_res['ph_tags'] or pm_res['md_samples']:
         det = []
-        if leak_hits:
-            det.append('标签 ' + ', '.join(leak_hits[:4]))
-        if md_hits:
-            det.append('疑似 Markdown 语法 %d 处' % len(md_hits))
+        if pm_res['ph_tags']:
+            det.append('标签 ' + '、'.join(pm_res['ph_tags'][:4]))
+        if pm_res['md_samples']:
+            det.append('疑似未渲染 Markdown（** / ### / `code`）%d 处' % len(pm_res['md_samples']))
         r.warn('元数据与工具残留', '正文不含写作提示/工程标签或 Markdown 残留', '；'.join(det))
     else:
         r.ok('元数据与工具残留', '正文不含写作提示/工程标签或 Markdown 残留')
 
-    # 收集纯中文散文段（摘要 + 第 4 节非标题/非题注/非图表/非公式顶层段），避免英文摘要、代码表、参考文献干扰
-    zh_prose_texts = []
+    # 收集纯中文散文段（摘要 + 正文节非标题/非题注/非图表/非公式顶层段）
+    zh_prose_pairs = []
+    label_lines = []
     if zh_abs_text.strip():
-        zh_prose_texts.append(zh_abs_text.strip())
-    for p in body_sec_ps:
+        zh_prose_pairs.append(('摘要', zh_abs_text.strip()))
+    for idx, p in enumerate(body_sec_ps, 1):
         if heading_level(p, styles) is not None:
             continue
         if caption_sid is not None and pstyle(p) == caption_sid:
@@ -1682,23 +1618,20 @@ def check(path, mode='auto'):
         ins_p = instr_text(p)
         if any(seq in ins_p for seq in CAPTION_SEQS) or 'SEQ 公式' in ins_p:
             continue
-        t = LEAD_ITEM_PREFIX_RE.sub('', ptext(p).strip())
+        raw_t = ptext(p).strip()
+        t = LEAD_PREFIX_RE.sub('', raw_t)
         if len(re.findall(r'[\u4e00-\u9fff]', t)) >= 12:
-            zh_prose_texts.append(t)
+            zh_prose_pairs.append(('正文段%d' % idx, t))
+            label_lines.append(('正文段%d' % idx, raw_t))
 
-    zh_prose_joined = '\n'.join(zh_prose_texts)
-    spaced = len(PANGU_L_SPACED_RE.findall(zh_prose_joined)) + len(PANGU_R_SPACED_RE.findall(zh_prose_joined))
-    tight = len(PANGU_L_TIGHT_RE.findall(zh_prose_joined)) + len(PANGU_R_TIGHT_RE.findall(zh_prose_joined))
-    total_mix = spaced + tight
-    if (total_mix >= 15 and (spaced / total_mix) >= 0.20) or spaced >= 12:
+    pg = audit_zh_pangu(zh_prose_pairs, min_samples=10)
+    if pg['warn']:
         r.warn('元数据与工具残留', '中文正文间距自然（无机械盘古之白）',
-               '中英/数字加空格 %d 处（占 %.0f%%，已排除单字母数学变量）'
-               % (spaced, 100.0 * spaced / max(total_mix, 1)))
+               '中英/数字加空格 %d 处（占 %.0f%%，已排除单字母数学变量）' % (pg['spaced'], pg['ratio_pct']))
     else:
         r.ok('元数据与工具残留', '中文正文间距自然（无机械盘古之白）',
-             '检出 %d/%d 处' % (spaced, total_mix) if total_mix else '无中英混排样本')
+             '检出 %d/%d 处' % (pg['spaced'], pg['total']) if pg['total'] else '无中英混排样本')
 
-    # FB-001：检测疑似因成对半角 ~ 误触发的异常下标（正文 + 摘要 + 数据表）
     sub_scan_ps = list(abstract_ps) + list(body_sec_ps) + [p for t in data_tbls for p in t.iter(W + 'p')]
     bad_subs = scan_suspicious_subscripts(sub_scan_ps)
     if bad_subs:
@@ -1707,91 +1640,24 @@ def check(path, mode='auto'):
     else:
         r.ok('元数据与工具残留', '无疑似误触发的异常长/中文下标（成对 ~ 排查）')
 
-    # ------------------------------------------------ 14. 文风与表达自查（仅作 WARN 人工复核提示，不设 FAIL）
-    # 14.1 句长节奏（防过度去 AI 味导致的电报碎句腔：全文高比例或单段连续碎句）
-    long_prose = [t for t in zh_prose_texts if len(re.findall(r'[\u4e00-\u9fff]', t)) >= 25]
-    sents = [s.strip() for t in long_prose for s in re.split(r'[。！？；]', t) if len(s.strip()) >= 4]
-    telegraph_paras = []
-    for t in long_prose:
-        ps = [s.strip() for s in re.split(r'[。！？；]', t) if len(s.strip()) >= 4]
-        if len(ps) >= 8:
-            sc = sum(1 for s in ps if len(s) <= 18)
-            if sc / len(ps) >= 0.75:
-                telegraph_paras.append('%d/%d句（%s…）' % (sc, len(ps), t[:14]))
-    if len(sents) >= 15:
-        short_cnt = sum(1 for s in sents if len(s) <= 18)
-        short_ratio = short_cnt / len(sents)
-        if short_ratio >= 0.45 or telegraph_paras:
-            reasons = []
-            if short_ratio >= 0.45:
-                reasons.append('全文≤18字短句占比 %.0f%%（%d/%d）' % (100.0 * short_ratio, short_cnt, len(sents)))
-            if telegraph_paras:
-                reasons.append('单段连续碎句 %d 段：%s' % (len(telegraph_paras), '；'.join(telegraph_paras[:2])))
-            r.warn('文风与表达自查', '句长节奏自然（防过度拆句电报腔）',
-                   '；'.join(reasons) + '，建议复核是否过度拆句')
+    # ------------------------------------------------ 14. 文风与表达自查（复用 core/audit_engine.py，仅 PASS/WARN）
+    en_prose_pairs = [('ABSTRACT', en_abs_text.strip())] if en_abs_text.strip() else []
+    sig = audit_style_signals(zh_prose_pairs, en_prose_pairs, label_lines)
+
+    for key, title in (
+        ('telegraph', '句长节奏自然（防过度拆句电报腔）'),
+        ('paren', '段落括注密度克制（无高密/套娃括号）'),
+        ('punct', '中文正文标点规范（无 ... / 单破折号 / 半角中文括号或直引号）'),
+        ('cliche', '中文 AI 高频套话抽样（多处扎堆时提醒复核）'),
+        ('label_list', '无机械“短标签：长解释”连续列表堆叠'),
+        ('en_ai', '英文摘要（ABSTRACT）AI 重灾词抽样'),
+    ):
+        item = sig[key]
+        detail = item['detail']
+        if item['warn']:
+            r.warn('文风与表达自查', title, detail)
         else:
-            r.ok('文风与表达自查', '句长节奏自然（防过度拆句电报腔）',
-                 '≤18字短句 %d/%d（%.0f%%）' % (short_cnt, len(sents), 100.0 * short_ratio))
-    else:
-        r.ok('文风与表达自查', '句长节奏自然（防过度拆句电报腔）', '正文样本 %d 句（低于统计门槛）' % len(sents))
-
-    # 14.2 段落括注密度与括号套括号
-    dense_paren_samples, nested_paren_cnt = [], 0
-    for t in zh_prose_texts:
-        if NESTED_PAREN_RE.search(t):
-            nested_paren_cnt += 1
-        if len(t) >= 60:
-            pcnt = len(PAREN_EXPL_RE.findall(t))
-            if pcnt >= 3 and (len(t) / pcnt) < 65:
-                dense_paren_samples.append('%d组/%d字（%s…）' % (pcnt, len(t), t[:14]))
-    if dense_paren_samples or nested_paren_cnt:
-        det = []
-        if dense_paren_samples:
-            det.append('高密括注 %d 段：%s' % (len(dense_paren_samples), '；'.join(dense_paren_samples[:2])))
-        if nested_paren_cnt:
-            det.append('括号套括号 %d 段' % nested_paren_cnt)
-        r.warn('文风与表达自查', '段落括注密度克制（无高密/套娃括号）', '；'.join(det))
-    else:
-        r.ok('文风与表达自查', '段落括注密度克制（无高密/套娃括号）')
-
-    # 14.3 中文正文标点规范（半角三点省略号 / 单根破折号 / 半角括号包裹中文）
-    ellipsis_hits = len(ELLIPSIS_ASCII_RE.findall(zh_prose_joined))
-    emdash_hits = len(SINGLE_EMDASH_RE.findall(zh_prose_joined))
-    ascii_paren_hits = ZH_ASCII_PAREN_RE.findall(zh_prose_joined)
-    punct_issues = []
-    if ellipsis_hits:
-        punct_issues.append('英文三点省略号 ... %d 处（应用 ……）' % ellipsis_hits)
-    if emdash_hits:
-        punct_issues.append('单根破折号 — %d 处（中文应用 ——）' % emdash_hits)
-    if ascii_paren_hits:
-        punct_issues.append('半角括号含中文 %d 处（如 %s）' % (len(ascii_paren_hits), ascii_paren_hits[0][:16]))
-    if punct_issues:
-        r.warn('文风与表达自查', '中文正文标点规范（无 ... / 单破折号 / 半角中文括号）', '；'.join(punct_issues))
-    else:
-        r.ok('文风与表达自查', '中文正文标点规范（无 ... / 单破折号 / 半角中文括号）')
-
-    # 14.4 中文 AI 高频套话抽样（多处扎堆才提示，避免黑名单误杀）
-    zh_cliche_hits = AI_ZH_CLICHE_RE.findall(zh_prose_joined)
-    zh_cliche_uniq = sorted(set(zh_cliche_hits))
-    if len(zh_cliche_uniq) >= 2 or len(zh_cliche_hits) >= 3:
-        r.warn('文风与表达自查', '中文 AI 高频套话抽样（多处扎堆时提醒复核）',
-               '命中 %d 处：%s' % (len(zh_cliche_hits), '、'.join(zh_cliche_uniq[:6])))
-    else:
-        r.ok('文风与表达自查', '中文 AI 高频套话抽样（多处扎堆时提醒复核）',
-             '零扎堆命中' if not zh_cliche_hits else '仅零星 1 处（%s），未达告警阈值' % zh_cliche_uniq[0])
-
-    # 14.5 英文摘要（ABSTRACT）AI 高频词抽样
-    if en_abs_text.strip():
-        en_strong = sorted({m.lower() for m in AI_EN_STRONG_RE.findall(en_abs_text)})
-        en_soft = sorted({m.lower() for m in AI_EN_SOFT_RE.findall(en_abs_text)})
-        en_all = sorted(set(en_strong + en_soft))
-        if en_strong or len(en_all) >= 2:
-            r.warn('文风与表达自查', '英文摘要（ABSTRACT）AI 重灾词抽样',
-                   '检出 %d 个高频词：%s（建议与中文摘要平实对照核查）' % (len(en_all), ', '.join(en_all[:6])))
-        else:
-            r.ok('文风与表达自查', '英文摘要（ABSTRACT）AI 重灾词抽样')
-    else:
-        r.ok('文风与表达自查', '英文摘要（ABSTRACT）AI 重灾词抽样', '未检出英文摘要正文')
+            r.ok('文风与表达自查', title, detail)
 
     return r
 
@@ -1801,7 +1667,7 @@ def main():
         sys.stdout.reconfigure(encoding='utf-8')
     except Exception:
         pass
-    parser = argparse.ArgumentParser(description='课程报告 / 毕业论文 .docx 格式、反水印与轻量文风自检')
+    parser = argparse.ArgumentParser(description='课程报告 / 毕业论文 .docx 格式、反水印与轻量文风自检（v2.0）')
     parser.add_argument('docx', help='待检查的 .docx 文件路径')
     parser.add_argument('--mode', choices=['auto', 'full', 'light'], default='auto',
                         help='检查模式：auto 自动识别 2/3/4/5 节，full 强制 5 节标准，light 适配精简/分报告（默认 auto）')

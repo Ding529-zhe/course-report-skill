@@ -2,6 +2,48 @@
 
 本仓库的版本号供人阅读与回滚使用。CC Switch 的更新检测基于内容哈希，与版本号无关。
 
+## 2.0.0 — 2026-12-24
+
+完成 `course-report-docx` 与 `report-humanizer` 的**分层融合重构**，一次性解决 `FEEDBACK.md` 全部 9 条 `OPEN` 缺陷与需求（`FB-005` ～ `FB-013`），建立统一报告与论文工作台并补齐全量自动化回归与 Word COM 真机验证。
+
+**架构升级（[FB-013]）**
+
+- **薄路由壳 `SKILL.md`（65 行）**：提炼 3 条不可违背铁律 + A/B/C 三路径按需懒加载分流，纯文字去 AI 味不再加载 5 节课程报告版式规范
+- **纯标准库共享内核 `core/`（零第三方依赖）**：收口单一真源 `writing-rules.md`、`inline_parser.py`、`png_cleaner.py`、`audit_engine.py` 与 `word_com_check.ps1`，彻底消灭双轨漂移
+- **三条隔离路径**：
+  - `mode_polish/`（路径 A）：已有 `.docx`/`.md`/`.txt`/`.tex` 稿件体检、去水印与去 AI 味精修
+  - `mode_any_template/`（路径 B）：任意老师模板适配、修复版 `ReportDocxBuilder` 与复杂表格型模板原位填表原语
+  - `presets/standard-academic-docx/`（路径 C）：原标准学术 2/3/4/5 节模板与 81+ 项专项检查器零损失迁入，全面复用共享内核
+
+**全量缺陷修复与功能增强（`FB-005` ～ `FB-012`）**
+
+- **[FB-005 · P0] 修复 `chapter` 模式 `STYLEREF` 域报错与 `[@sec:]` 求值为 `0`**：
+  - `mode_any_template/docx_primitives.py` 在 `chapter` 模式下自动检测或按 ECMA-376 合规顺序注入 `Heading 1/2/3` 多级自动编号（支持 `auto`/`fallback`/`strict` 三策略）并自动绑定标题样式
+  - `[@sec:id]` 按目标段落是否含 `numPr` 动态决定是否加 `\w`（前向与后向引用均自适应）；无 `numPr` 时仅给编号前缀（或标题文本）挂书签并用普通 `REF \h`，Word COM 实测零报错、零 `0` 退化
+- **[FB-006 · P0] 统一行内词法解析器并打通题注与英文摘要**：
+  - `core/inline_parser.py` 彻底免疫 `5.64~5.84GB`、`F01~F20`、`a * b + c * d`、`a*b + c*d`、`int *p, *q`、`x ^ y ^ z` 与 `x**2 + y**2`，同时精确支持 `*c*~i~`、`H~2~O`、`10_{2}`、`2^{n+1}`、`*O*(*n*^2^)` 及 `\~`/`\^`/`\*` 转义
+  - `build_report.py` 的 `build_caption_p()` 与英文摘要段落均接入统一行内解析
+- **[FB-007 · P1] 表格数组越界归一化与 `CT_TcPr` 顺序合规**：
+  - `build_report.py` 与 `docx_primitives.py` 均按最大列数安全归一化 `header`/`rows`/`align`/`widths_cm`
+  - `docx_primitives.py` 新增 `_ordered_set_tcpr()` 严格按 `tcW < tcBorders < shd < tcMar < vAlign` 写入
+- **[FB-008 · P1] 修复关闭 `include_references` 但正文含引文时目录缓存漏收「参考文献」**：
+  - `build_report.py` 的 `pass1_index()` 预扫描正文引文并同步 `emit_refs` 与 `toc_entries`
+- **[FB-009 · P1] 修复 `audit_engine.py` 三处边界缺陷**：
+  - `DOCX_MD_LEAK_RE` 放行 `x**2 + y**2` 算术幂次；`clean-meta --author/--title` 缺 XML 节点时自动创建；`REF_HEADING_RE` 兼容 `五、参考文献`/`第6章 参考文献`/`6.1 参考文献`/`7 References`；跨表格单元格边界自动打断列表连续计数避免表单行误报
+- **[FB-010 · P1] 消除 `check_report.py` 与 `audit_engine.py` 双轨漂移**：
+  - `check_report.py` 直接调用 `core/audit_engine.py`，修复 4 节无摘要版式识别，补齐反引号、如上表/如下表、`TPC-H` 复合词元盘古之白、小样本单段电报腔与 WPS/KSO/custom.xml 检测
+  - `build_report.py` 接入 `core/png_cleaner.py` 实现无 Pillow 纯标准库 PNG 块无损剥离，`logo_path` 缺失显式报错；`prepare_report.py` 同步清理 `app.xml`/`custom.xml`
+- **[FB-011 · P2] 统一 Word COM 渲染脚本中英文域报错与节数自适应**：
+  - `core/word_com_check.ps1` 同时拦截中文 `错误!`/`错误！` 与英文 `Error!`，默认 `-ExpectSections 0` 自动适配 2/3/4/5 节，支持 `-Mode standard|generic` 与 `-Json` 输出
+- **[FB-012 · P1] 新增表格型 Word 模板原位填表原语**：
+  - `docx_primitives.py` 新增 `inspect_template()`、`find_cell_by_label()`（自动跨合并列/行）与 `fill_cell()`（零破坏原单元格边框/底纹/合并跨度，支持单元格内写入富文本、代码块与原生 `SEQ`/`REF \h`）
+- **仓库与同步流程**：新增 `tools/sync-from-antigravity.ps1` 以 Antigravity 目录作为唯一源目录同步（自动排除 `__pycache__` / `*.pyc`）
+
+**验证**
+
+- `tests/` 3 套自动化回归测试（17 项用例，含真实 Microsoft Word COM 刷域渲染与英文 `Error!` 反例拦截）：**17/17 PASS**
+- 真实 9×4 合并单元格实验报告模板原位填表回归：`inspect_template` 识别全部 12 个独立单元格，Word COM `field_errors=0 / fig_splits=0`，`audit_engine --final` **16 PASS / 0 WARN / 0 FAIL**
+
 ## 1.5.0 — 2026-12-23
 
 集中修复 `FEEDBACK.md` 中登记的 **4 条跨会话使用缺陷与需求（FB-001 ~ FB-004）**，新增跨会话缺陷台账工具。

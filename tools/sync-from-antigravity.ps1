@@ -1,35 +1,39 @@
 ﻿<#
 .SYNOPSIS
-    把 WorkBuddy 里的 skill 同步进本仓库，并提交推送。
+    把 Antigravity 里的 skill 同步进本仓库，并可选提交推送。
 
 .DESCRIPTION
-    日常只在 ~/.workbuddy/skills/<skill> 里改技能，改完跑这个脚本，
-    仓库根目录的 <skill>/ 会被镜像成一致的内容，然后提交并推送。
-    推上去之后 CC Switch 点「刷新」就能看到更新。
+    日常只在 ~/.gemini/config/plugins/personal-guidelines/skills/<skill> 里改技能，
+    改完跑这个脚本，仓库根目录的 <skill>/ 会被镜像成一致的内容（自动排除 __pycache__ 与 *.pyc），
+    然后提交并推送。推上去之后 CC Switch 点「刷新」就能看到更新。
 
 .PARAMETER SkillName
     技能目录名，默认 course-report-docx。必须与 SKILL.md 里的 name 一致。
 
 .PARAMETER Source
-    源目录，默认 %USERPROFILE%\.workbuddy\skills\<SkillName>。
+    源目录，默认 %USERPROFILE%\.gemini\config\plugins\personal-guidelines\skills\<SkillName>。
 
 .PARAMETER Message
     提交信息。留空则自动生成带时间戳的默认信息。
+
+.PARAMETER NoCommit
+    只做镜像同步，不执行 git commit 与 git push。
 
 .PARAMETER NoPush
     只提交不推送。
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File tools/sync-from-workbuddy.ps1
+    powershell -ExecutionPolicy Bypass -File tools/sync-from-antigravity.ps1 -NoCommit
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File tools/sync-from-workbuddy.ps1 -Message "fix: 修正题注字号"
+    powershell -ExecutionPolicy Bypass -File tools/sync-from-antigravity.ps1 -Message "feat: 升级 v2.0.0"
 #>
 [CmdletBinding()]
 param(
     [string]$SkillName = 'course-report-docx',
     [string]$Source = '',
     [string]$Message = '',
+    [switch]$NoCommit,
     [switch]$NoPush
 )
 
@@ -37,7 +41,7 @@ $ErrorActionPreference = 'Stop'
 
 $repo = Split-Path -Parent $PSScriptRoot
 if ($Source -eq '') {
-    $Source = Join-Path $env:USERPROFILE ".workbuddy\skills\$SkillName"
+    $Source = Join-Path $env:USERPROFILE ".gemini\config\plugins\personal-guidelines\skills\$SkillName"
 }
 $dest = Join-Path $repo $SkillName
 
@@ -52,10 +56,15 @@ Write-Output "源  ：$Source"
 Write-Output "目标：$dest"
 Write-Output ''
 
-# 镜像复制。robocopy 退出码 0-7 都算成功，>=8 才是真错误。
-robocopy $Source $dest /MIR /NFL /NDL /NJH /NJS /NP /XD .git | Out-Null
+# 镜像复制（排除 .git 与 __pycache__ / *.pyc）。robocopy 退出码 0-7 均算成功，>=8 才是真错误。
+robocopy $Source $dest /MIR /NFL /NDL /NJH /NJS /NP /XD .git __pycache__ /XF *.pyc | Out-Null
 if ($LASTEXITCODE -ge 8) {
     throw "robocopy 失败，退出码 $LASTEXITCODE"
+}
+
+if ($NoCommit) {
+    Write-Output '已完成镜像同步（按 -NoCommit 要求，未提交未推送）。'
+    exit 0
 }
 
 $status = git -C $repo status --porcelain

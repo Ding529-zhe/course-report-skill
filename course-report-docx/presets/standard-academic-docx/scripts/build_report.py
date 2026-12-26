@@ -1,45 +1,39 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""课程报告 / 毕业论文 .docx 原生 OOXML 构建器
+"""课程报告 / 毕业论文 .docx 原生 OOXML 构建器（v2.0，标准学术预设）
 
-从结构化 JSON 依托 assets/course-report-template.docx 构建完整的 Word 长文档，
-全面使用 Word 原生底层机制（非纯文本假序号）：
-  - 封面：原位替换 7 处占位符，完整保留 5x2 浮动信息表与内嵌方正大黑简体
-  - 标题：套用模板内置 heading 1/2/3（挂接 numId=1 多级联动编号）+ _Toc 书签
-  - 分条列表：动态创建 restarted <w:num> + startOverride=1（1. -> (1) -> (a)）
-  - 目录：原生 TOC \\o "1-3" \\h \\z \\u 域 + HYPERLINK + PAGEREF 缓存条目
-  - 题注：原生 STYLEREF 1 \\s + 不换行连字符 + SEQ（图/表/公式/代码）+ 隐藏 _Ref 书签
-  - 交叉引用：正文 [@fig:id] / [@tbl:id] / [@alg:id] / [@eq:id] / [@sec:id]
-              自动编译为原生 { REF _Ref... \\h \\* MERGEFORMAT }（支持 Ctrl+Click 跳转与 F9 重算）
-  - 参考文献：原生 word/endnotes.xml 尾注（按首次引用顺序自动编号、五号宋体悬挂缩进、
-              节末尾 sectEnd + 阿拉伯数字 decimal + 无分隔横线）；
-              重复引用自动编译为 { NOTEREF _Ref... \\h }（支持 Ctrl+Click 跳转）；
-              支持 [@cite:k1,k2,k3] 自动合并为 [1-3]（中间尾注 vanish 隐藏）与 [@citesubj:k1] 作主语不上标
-  - 算法框：2x1 三线式表格（上下 1.5 磅、无竖线、五号 10.5pt）+ 每框重启 1: 自动行号
-  - 反水印：自动剥离嵌入 PNG/JPEG 软件元数据（有 Pillow 时）并清空文档工具水印
+从结构化 JSON 依托 presets/standard-academic-docx/assets/course-report-template.docx 构建完整的 Word 长文档，
+复用共享内核 core/inline_parser.py、core/png_cleaner.py 与 core/audit_engine.py，
+纯 Python 3 标准库零第三方依赖（Pillow 保持完全可选）。
+
+v2.0 升级要点：
+  - [FB-006] 接入 core/inline_parser.py 统一词法（免疫 a * b + c * d / x**2 + y**2 / 5.64~5.84GB / x ^ y ^ z），
+             并让题注（build_caption_p）与英文摘要支持行内上下标与斜体；
+  - [FB-007] 表格 align 与 widths_cm 安全归一化，杜绝短数组 IndexError；
+  - [FB-008] pass1_index 预扫描正文引文同步 emit_refs 与目录缓存条目，消除目录条目数不一致；
+  - [FB-010] 接入 core/png_cleaner.py 实现无 Pillow 纯标准库无损剥离 PNG 绘图软件元数据，
+             清理 docProps/custom.xml 水印，logo_path 缺失显式报错并扫描全部封面元素。
 
 用法:
-    python build_report.py report.json --out 输出.docx
-    python build_report.py report.json --template assets/course-report-template.docx --out 输出.docx
-
-只依赖 Python 3 标准库（若已安装 Pillow 则自动启用图片元数据剥离）。
+    python presets/standard-academic-docx/scripts/build_report.py report.json --out 输出.docx
 """
 
 import argparse
-import io
 import json
-import os
 import re
-import struct
 import sys
 import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-try:
-    from PIL import Image
-except ImportError:
-    Image = None
+SCRIPT_DIR = Path(__file__).resolve().parent
+SKILL_ROOT = SCRIPT_DIR.parents[2]
+if str(SKILL_ROOT) not in sys.path:
+    sys.path.insert(0, str(SKILL_ROOT))
+
+from core.audit_engine import clean_app_xml, clean_custom_xml  # noqa: E402
+from core.inline_parser import iter_ref_tags, parse_inline  # noqa: E402
+from core.png_cleaner import clean_image_bytes  # noqa: E402
 
 W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
 R = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
@@ -48,7 +42,6 @@ A = '{http://schemas.openxmlformats.org/drawingml/2006/main}'
 PIC = '{http://schemas.openxmlformats.org/drawingml/2006/picture}'
 XML_SPACE = '{http://www.w3.org/XML/1998/namespace}space'
 
-SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_TEMPLATE = SCRIPT_DIR.parent / 'assets' / 'course-report-template.docx'
 
 HDR_PLACEHOLDER = 'XXXXXXX课程报告'
@@ -77,23 +70,6 @@ RPR_ORDER = ['rStyle', 'rFonts', 'b', 'bCs', 'i', 'iCs', 'caps', 'smallCaps',
              'bdr', 'shd', 'fitText', 'vertAlign', 'rtl', 'cs', 'em', 'lang',
              'eastAsianLayout', 'specVanish', 'oMath',
              'ins', 'del', 'moveFrom', 'moveTo', 'rPrChange']
-
-# 行内语法正则：
-# - 交叉引用/尾注：[@fig:id] [@tbl:id] [@alg:id] [@eq:id] [@sec:id] [@cite:a,b] [@citesubj:a]
-# - 显式转义：\~ \^（输出字面 ~ / ^）
-# - 粗体/斜体：**bold** *italic*
-# - 显式上下标：^{sup} _{sub}（无歧义，支持复杂下标或数字后下标）
-# - 简写上下标：^sup^ 与收窄后的短变量下标 ~sub~（前置 (?<![0-9.]) 防止误吞 5.64~5.84 / F01~F20 等范围波浪号）
-INLINE_TOKEN_RE = re.compile(
-    r'(\[@(?:fig|tbl|alg|eq|sec|cite|citesubj):[^\]]+\]'
-    r'|\\[~^]'
-    r'|\*\*[^*\n]+?\*\*'
-    r'|\*[^*\n]+?\*'
-    r'|\^\{[^}\n]{1,24}\}'
-    r'|_\{[^}\n]{1,24}\}'
-    r'|\^[A-Za-z0-9_+\-*/,.()α-ωΑ-Ω]{1,12}\^'
-    r'|(?<![0-9.])~[A-Za-z0-9_+\-α-ωΑ-Ω]{1,10}(?:,[A-Za-z0-9_+\-α-ωΑ-Ω]{1,4})?~)'
-)
 
 LEAD_CHAP_RE = re.compile(r'^第\s*\d+\s*章\s*')
 LEAD_SEC_RE = re.compile(r'^\d+(?:\.\d+)+\s*')
@@ -215,7 +191,6 @@ def add_nbhyphen_run(p, rPr=None):
     r = mk('r')
     if rPr is not None:
         cp = clone_el(rPr)
-        # 去除 hint="eastAsia"，避免 WPS 在不换行连字符后插入中西文间距（如“图2- 1”）
         rf = cp.find(q('rFonts'))
         if rf is not None:
             rf.attrib.pop(q('hint'), None)
@@ -234,13 +209,12 @@ def add_tab_run(p, rPr=None):
 
 def add_complex_field(p, instr, cached_text, rPr=None, result_rPr=None):
     """按 Word 原生规范以 5 个同级兄弟 <w:r> 生成复杂域（绝不嵌套 <w:r>）。"""
-    # 1. begin
     r1 = mk('r')
     if rPr is not None:
         r1.append(clone_el(rPr))
     r1.append(mk('fldChar', {'fldCharType': 'begin'}))
     p.append(r1)
-    # 2. instrText
+
     r2 = mk('r')
     if rPr is not None:
         r2.append(clone_el(rPr))
@@ -248,17 +222,17 @@ def add_complex_field(p, instr, cached_text, rPr=None, result_rPr=None):
     it.set(XML_SPACE, 'preserve')
     r2.append(it)
     p.append(r2)
-    # 3. separate
+
     r3 = mk('r')
     if rPr is not None:
         r3.append(clone_el(rPr))
     r3.append(mk('fldChar', {'fldCharType': 'separate'}))
     p.append(r3)
-    # 4. cached display text
+
     disp_rPr = result_rPr if result_rPr is not None else rPr
     if cached_text:
         add_run(p, cached_text, disp_rPr)
-    # 5. end
+
     r5 = mk('r')
     if rPr is not None:
         r5.append(clone_el(rPr))
@@ -295,46 +269,12 @@ def replace_across_runs(p, old, new, limit=8):
 
 
 def read_image_bytes_and_size(path: Path):
-    """读取图片字节与像素宽高；若安装 Pillow 则剥离 PNG/JPEG 软件元数据。"""
-    ext = path.suffix.lower()
-    if Image is not None and ext in ('.png', '.jpg', '.jpeg'):
-        with Image.open(path) as im:
-            w_px, h_px = im.size
-            buf = io.BytesIO()
-            if ext in ('.jpg', '.jpeg'):
-                im.convert('RGB').save(buf, format='JPEG', quality=92)
-                return buf.getvalue(), 'jpeg', w_px, h_px
-            mode = 'RGBA' if im.mode in ('RGBA', 'LA', 'P') else 'RGB'
-            im.convert(mode).save(buf, format='PNG', optimize=True)
-            return buf.getvalue(), 'png', w_px, h_px
-
-    data = path.read_bytes()
-    w_px, h_px = None, None
-    if data.startswith(b'\x89PNG\r\n\x1a\n') and len(data) >= 24:
-        w_px, h_px = struct.unpack('>II', data[16:24])
-        return data, 'png', w_px, h_px
-    if data.startswith(b'\xff\xd8'):
-        pos = 2
-        while pos + 4 < len(data):
-            if data[pos] != 0xFF:
-                break
-            marker = data[pos + 1]
-            pos += 2
-            if marker in (0xD8, 0xD9):
-                continue
-            if pos + 2 > len(data):
-                break
-            seg_len = struct.unpack('>H', data[pos:pos + 2])[0]
-            if marker in (0xC0, 0xC1, 0xC2) and pos + 7 <= len(data):
-                h_px, w_px = struct.unpack('>HH', data[pos + 3:pos + 7])
-                break
-            pos += seg_len
-        return data, 'jpeg', w_px, h_px
-    return data, ext.lstrip('.') or 'png', w_px, h_px
+    """复用 core/png_cleaner.py：无 Pillow 时也无损剥离 PNG 绘图软件元数据并读取宽高（解决 FB-010）。"""
+    data, ext, w_px, h_px, _ = clean_image_bytes(path)
+    return data, ext, w_px, h_px
 
 
 def make_inline_drawing(rid, docpr_id, name, cx_emu, cy_emu):
-    """构造标准 DrawingML 嵌入式图片 <w:drawing> 元素。"""
     xml_str = (
         '<w:drawing xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
         ' xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"'
@@ -382,20 +322,17 @@ class CourseReportBuilder:
         self.bm_counter = 100
         self.docpr_counter = 100
         self.media_counter = 100
-        self.new_media = {}       # zip_path -> bytes
-        self.new_rels = []        # (rId, type_uri, target)
+        self.new_media = {}
+        self.new_rels = []
         self.next_rid_num = 100
         self.extra_extensions = set()
 
-        # 样式内置名 -> styleId
         self.style_ids = {}
         self.char_style_ids = {}
 
-        # Pass 1 登记表
-        self.targets = {}         # semantic id -> {'kind', 'bm', 'cached', 'toc_bm'}
-        self.toc_entries = []     # [{'level', 'num', 'title', 'toc_bm', 'numbered'}]
+        self.targets = {}
+        self.toc_entries = []
 
-        # 模式与分节开关（FB-002：支持 full 5节标准版 / light 2节精简版 / 细粒度开关自由组合）
         raw_mode = str(config.get('mode') or 'full').strip().lower()
         if raw_mode not in ('full', 'light'):
             raise ValueError("mode 仅支持 'full' 或 'light'，收到：%r" % raw_mode)
@@ -404,9 +341,9 @@ class CourseReportBuilder:
         self.include_abstract = bool(config['include_abstract']) if 'include_abstract' in config else default_on
         self.include_toc = bool(config['include_toc']) if 'include_toc' in config else default_on
         self.include_references = bool(config['include_references']) if 'include_references' in config else default_on
+        self.emit_refs = self.include_references
 
-        # 参考文献尾注登记表（按正文首次引用顺序分配；同时支持 dict 与 list[{"id","text"}]）
-        self.ref_catalog = {}     # key -> text
+        self.ref_catalog = {}
         raw_refs = config.get('references')
         if isinstance(raw_refs, dict):
             for k, v in raw_refs.items():
@@ -416,10 +353,9 @@ class CourseReportBuilder:
             for item in raw_refs:
                 if isinstance(item, dict) and item.get('id') and item.get('text'):
                     self.ref_catalog[str(item['id']).strip()] = str(item['text']).strip()
-        self.cited_order = []     # [key1, key2, ...]
-        self.cited_info = {}      # key -> {'num': 1, 'en_id': 1, 'bm': '_Ref...'}
+        self.cited_order = []
+        self.cited_info = {}
 
-        # numbering.xml 动态状态
         self.num_root = None
         self.sublist_abstract_id = None
         self.algo_abstract_id = '1'
@@ -464,7 +400,6 @@ class CourseReportBuilder:
         new_abs_id = str(max(abs_ids, default=2) + 1)
         self.sublist_abstract_id = new_abs_id
 
-        # 新增 3 级正文分项多级列表：1. -> （1） -> （a）（严格匹配原模板批注 15）
         abs_xml = (
             '<w:abstractNum xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
             ' w:abstractNumId="{aid}">'
@@ -487,7 +422,6 @@ class CourseReportBuilder:
             '</w:abstractNum>'
         ).format(aid=new_abs_id)
         abs_el = ET.fromstring(abs_xml)
-        # ECMA-376 要求所有 abstractNum 必须排在第一个 w:num 之前
         children = list(self.num_root)
         first_num_idx = next((i for i, c in enumerate(children) if c.tag == q('num')), len(children))
         self.num_root.insert(first_num_idx, abs_el)
@@ -502,6 +436,67 @@ class CourseReportBuilder:
         num_el.append(lo)
         self.num_root.append(num_el)
         return nid
+
+    # ---------------- FB-008：预扫描正文中是否存在 [@cite:] / [@citesubj:]
+    def _has_body_citations(self) -> bool:
+        def text_has_cite(s) -> bool:
+            if not s:
+                return False
+            return any(k in ('cite', 'citesubj') for k, _ in iter_ref_tags(str(s)))
+
+        def list_has_cite(items) -> bool:
+            for it in items or []:
+                if isinstance(it, str):
+                    if text_has_cite(it):
+                        return True
+                elif isinstance(it, dict):
+                    if text_has_cite(it.get('text')) or text_has_cite(it.get('detail')):
+                        return True
+                    if list_has_cite(it.get('items')):
+                        return True
+            return False
+
+        def blocks_has_cite(blocks) -> bool:
+            for b in blocks or []:
+                bt = b.get('type', 'p')
+                if bt in ('p', 'equation', 'theorem'):
+                    if text_has_cite(b.get('text')):
+                        return True
+                elif bt in ('list', 'numbered_list'):
+                    if list_has_cite(b.get('items')):
+                        return True
+                elif bt == 'figure':
+                    if text_has_cite(b.get('caption')):
+                        return True
+                elif bt == 'table':
+                    if text_has_cite(b.get('caption')):
+                        return True
+                    for c in b.get('header') or []:
+                        if text_has_cite(c):
+                            return True
+                    for row in b.get('rows') or []:
+                        for c in row or []:
+                            if text_has_cite(c):
+                                return True
+                elif bt == 'algorithm':
+                    if text_has_cite(b.get('caption')) or text_has_cite(b.get('code')):
+                        return True
+                    for lst_key in ('inputs', 'outputs', 'lines'):
+                        for ln in b.get(lst_key) or []:
+                            if text_has_cite(ln):
+                                return True
+            return False
+
+        for ch in self.cfg.get('chapters') or []:
+            if blocks_has_cite(ch.get('blocks')):
+                return True
+            for sec in ch.get('sections') or []:
+                if blocks_has_cite(sec.get('blocks')):
+                    return True
+                for sub in sec.get('subsections') or []:
+                    if blocks_has_cite(sub.get('blocks')):
+                        return True
+        return False
 
     # ---------------- Pass 1：预登记所有标题、图表公式算法编号与书签
     def pass1_index(self):
@@ -610,8 +605,9 @@ class CourseReportBuilder:
                         }
                     scan_blocks(sub.get('blocks'))
 
-        # 参考文献仅在启用时收入一级目录（无编号）
-        if self.include_references:
+        # FB-008：若正文实际含引文，同步提前开启 emit_refs 并把“参考文献”收入目录缓存
+        self.emit_refs = self.include_references or self._has_body_citations()
+        if self.emit_refs:
             self.ref_toc_bm = self.make_toc_bm_name()
             self.toc_entries.append({
                 'level': 1, 'num': '', 'title': '参考文献',
@@ -619,6 +615,7 @@ class CourseReportBuilder:
             })
         else:
             self.ref_toc_bm = None
+
         if self.cfg.get('acknowledgement'):
             self.ack_toc_bm = self.make_toc_bm_name()
             self.toc_entries.append({
@@ -628,27 +625,17 @@ class CourseReportBuilder:
         else:
             self.ack_toc_bm = None
 
-    # ---------------- 行内文本 + 交叉引用 + 尾注渲染
+    # ---------------- 行内文本 + 交叉引用 + 尾注渲染（复用 core/inline_parser.py）
     def emit_citation(self, p, keys, base_sz=24, as_subject=False):
-        """原生 Word 尾注引用（首次插 endnoteReference + 书签，重复插 NOTEREF \\h）。
-
-        支持：
-          - 单篇：[1]（上标）或作主语 [7]（基线）
-          - 两篇：[1,2]
-          - 3 篇及以上连续：[1-3]（中间引用设 vanish 隐藏）
-        """
         valid_keys = [k.strip() for k in keys if k.strip()]
         if not valid_keys:
             return
         vert = None if as_subject else 'superscript'
-        # 所有引用括号/逗号/连字符/编号均设 hint=None（纯 Times New Roman），
-        # 避免 hint=eastAsia 在 Word/WPS 下触发中西文间距或字高错位
         brk_rPr = make_rPr(
             east='宋体', ascii_font='Times New Roman', sz=base_sz,
             vert_align=vert, hint=None,
         )
 
-        # 注册每个 key 并记录是否首次出现
         resolved = []
         for k in valid_keys:
             if k not in self.ref_catalog:
@@ -660,7 +647,7 @@ class CourseReportBuilder:
                 self.cited_order.append(k)
                 self.cited_info[k] = {
                     'num': num,
-                    'en_id': num,       # endnote id 从 1 起（separator=-1, cont=0）
+                    'en_id': num,
                     'bm': self.make_ref_bm_name(),
                 }
             info = self.cited_info[k]
@@ -680,8 +667,6 @@ class CourseReportBuilder:
                 bm_id = self.next_bm_id()
                 p.append(mk('bookmarkStart', {'id': bm_id, 'name': info['bm']}))
                 r = mk('r')
-                # 上标态同时显式写 vertAlign=superscript + endnote reference 样式，双保险防回退；
-                # 作主语态（as_subject）不挂上标样式且显式 baseline，彻底杜绝 Word/WPS 刷域或复制时误翻上标
                 rPr = make_rPr(
                     east='宋体', ascii_font='Times New Roman', sz=base_sz,
                     vert_align='baseline' if as_subject else 'superscript',
@@ -698,7 +683,6 @@ class CourseReportBuilder:
                     east='宋体', ascii_font='Times New Roman', sz=base_sz,
                     vert_align=vert, vanish=hidden, hint=None,
                 )
-                # NOTEREF \h \* MERGEFORMAT：支持 Ctrl+Click 跳转，按 F9 刷新后仍锁定上标/基线格式
                 add_complex_field(
                     p,
                     'NOTEREF %s \\h \\* MERGEFORMAT' % info['bm'],
@@ -721,34 +705,32 @@ class CourseReportBuilder:
         add_run(p, ']', brk_rPr)
 
     def emit_inline(self, p, text, east='宋体', ascii_font='Times New Roman',
-                    sz=24, bold=False, italic=False):
+                    sz=24, bold=False, italic=False, hint='eastAsia'):
         if not text:
             return
-        base_rPr = make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, italic=italic)
-        for tok in INLINE_TOKEN_RE.split(text):
-            if not tok:
-                continue
-            if tok.startswith('[@') and tok.endswith(']'):
-                inner = tok[2:-1]
-                kind, payload = inner.split(':', 1)
-                if kind == 'cite':
+        base_rPr = make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, italic=italic, hint=hint)
+        for kind, val in parse_inline(str(text)):
+            if kind == 'ref' and ':' in val:
+                rkind, payload = val.split(':', 1)
+                rkind = rkind.strip().lower()
+                if rkind == 'cite':
                     self.emit_citation(p, payload.split(','), base_sz=sz, as_subject=False)
-                elif kind == 'citesubj':
+                elif rkind == 'citesubj':
                     self.emit_citation(p, payload.split(','), base_sz=sz, as_subject=True)
-                elif kind in ('fig', 'tbl', 'alg', 'eq', 'sec'):
+                elif rkind in ('fig', 'tbl', 'alg', 'eq', 'sec'):
                     tid = payload.strip()
                     tgt = self.targets.get(tid)
                     if not tgt:
-                        self.warnings.append('未找到交叉引用目标：%s' % tok)
-                        add_run(p, tok, base_rPr)
+                        self.warnings.append('未找到交叉引用目标：[@%s]' % val)
+                        add_run(p, '[@%s]' % val, base_rPr)
                         continue
-                    if kind == 'eq':
+                    if rkind == 'eq':
                         add_run(p, '公式', base_rPr)
                         add_complex_field(
                             p, 'REF %s \\h \\* MERGEFORMAT' % tgt['bm'],
                             tgt['cached'], rPr=base_rPr,
                         )
-                    elif kind == 'sec':
+                    elif rkind == 'sec':
                         add_complex_field(
                             p, 'REF %s \\w \\h \\* MERGEFORMAT' % tgt['bm'],
                             tgt['cached'], rPr=base_rPr,
@@ -759,23 +741,19 @@ class CourseReportBuilder:
                             tgt['cached'], rPr=base_rPr,
                         )
                 else:
-                    add_run(p, tok, base_rPr)
-            elif tok in ('\\~', '\\^'):
-                add_run(p, tok[1], base_rPr)
-            elif tok.startswith('**') and tok.endswith('**') and len(tok) > 4:
-                add_run(p, tok[2:-2], make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=True, italic=italic))
-            elif tok.startswith('*') and tok.endswith('*') and len(tok) > 2:
-                add_run(p, tok[1:-1], make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, italic=True))
-            elif tok.startswith('^{') and tok.endswith('}') and len(tok) > 3:
-                add_run(p, tok[2:-1], make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, vert_align='superscript', hint=None))
-            elif tok.startswith('_{') and tok.endswith('}') and len(tok) > 3:
-                add_run(p, tok[2:-1], make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, vert_align='subscript', hint=None))
-            elif tok.startswith('^') and tok.endswith('^') and len(tok) > 2:
-                add_run(p, tok[1:-1], make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, vert_align='superscript', hint=None))
-            elif tok.startswith('~') and tok.endswith('~') and len(tok) > 2:
-                add_run(p, tok[1:-1], make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, vert_align='subscript', hint=None))
+                    add_run(p, '[@%s]' % val, base_rPr)
+            elif kind == 'bold':
+                add_run(p, val, make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=True, italic=italic, hint=hint))
+            elif kind == 'italic':
+                add_run(p, val, make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, italic=True, hint=hint))
+            elif kind == 'sup':
+                add_run(p, val, make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, italic=italic,
+                                         vert_align='superscript', hint=None))
+            elif kind == 'sub':
+                add_run(p, val, make_rPr(east=east, ascii_font=ascii_font, sz=sz, bold=bold, italic=italic,
+                                         vert_align='subscript', hint=None))
             else:
-                add_run(p, tok, base_rPr)
+                add_run(p, val, base_rPr)
 
     # ---------------- 各类块元素生成
     def build_heading(self, level, title, toc_bm, numbered=True, sz=None, pbb=None, ref_bm=None):
@@ -851,7 +829,6 @@ class CourseReportBuilder:
         return p
 
     def build_list_blocks(self, block):
-        """原生重启多级列表（1. -> （1） -> （a））。"""
         nid = self.alloc_restarted_num(self.sublist_abstract_id)
         out = []
 
@@ -890,7 +867,7 @@ class CourseReportBuilder:
 
     def build_caption_p(self, label_prefix, seq_tag, chap_num, seq_num, title,
                         bm_name, keep_next=False, sep_spaces=' '):
-        """构造统一规范题注：宋体五号 10.5pt、加粗、居中、无缩进 + STYLEREF/SEQ + 隐藏 _Ref 书签。"""
+        """构造统一规范题注：宋体五号 10.5pt、加粗、居中、无缩进 + STYLEREF/SEQ + 隐藏 _Ref 书签（支持行内格式，FB-006）。"""
         p = mk('p')
         pPr = mk('pPr')
         pPr.append(mk('pStyle', {'val': self.style_ids['caption']}))
@@ -909,7 +886,10 @@ class CourseReportBuilder:
         add_complex_field(p, 'SEQ %s \\* ARABIC \\s 1' % seq_tag, str(seq_num), rPr=cap_rPr)
         p.append(mk('bookmarkEnd', {'id': bm_id}))
         if title:
-            add_run(p, sep_spaces + title, cap_rPr)
+            self.emit_inline(
+                p, sep_spaces + title,
+                east='宋体', ascii_font='Times New Roman', sz=21, bold=True,
+            )
         return p
 
     def build_figure_blocks(self, block):
@@ -973,18 +953,36 @@ class CourseReportBuilder:
             keep_next=True, sep_spaces=' ',
         ))
 
-        header = block.get('header') or []
-        rows = block.get('rows') or []
+        header = list(block.get('header') or [])
+        rows = [list(r or []) for r in (block.get('rows') or [])]
         ncols = max([len(header)] + [len(r) for r in rows]) if (header or rows) else 1
-        widths_cm = block.get('widths_cm')
-        if widths_cm and len(widths_cm) == ncols:
-            col_twips = [int(float(w) * 566.93) for w in widths_cm]
-        else:
-            # 正文版心宽 21 - 6 = 15 cm ≈ 8504 缇，留余量 8200 缇均分
-            each = 8200 // ncols
-            col_twips = [each] * ncols
 
-        aligns = block.get('align') or ['center'] * ncols
+        # FB-007：widths_cm 与 align 均按 ncols 安全归一化，永不抛 IndexError
+        widths_cm = block.get('widths_cm')
+        if widths_cm:
+            w_in = [int(float(w) * 566.93) for w in widths_cm if float(w) > 0]
+            if len(w_in) >= ncols:
+                col_twips = w_in[:ncols]
+            elif w_in:
+                rem = max(900, 8200 - sum(w_in))
+                col_twips = w_in + [rem // (ncols - len(w_in))] * (ncols - len(w_in))
+            else:
+                col_twips = [8200 // ncols] * ncols
+        else:
+            col_twips = [8200 // ncols] * ncols
+
+        raw_aligns = list(block.get('align') or [])
+        valid_jcs = {'left', 'center', 'right', 'both', 'justify'}
+        aligns = []
+        for ci in range(ncols):
+            if ci < len(raw_aligns):
+                a_val = str(raw_aligns[ci]).strip().lower()
+                if a_val == 'justify':
+                    a_val = 'both'
+                aligns.append(a_val if a_val in valid_jcs else 'center')
+            else:
+                aligns.append('center')
+
         tbl = mk('tbl')
         tblPr = mk('tblPr')
         if 'table grid' in self.style_ids:
@@ -1046,7 +1044,6 @@ class CourseReportBuilder:
         return out
 
     def build_equation_block(self, block):
-        """居中公式 + 右对齐编号（章-序），带 STYLEREF + SEQ 公式 + 隐藏 _Ref 书签。"""
         p = mk('p')
         pPr = mk('pPr')
         pPr.append(mk('pStyle', {'val': self.style_ids['caption']}))
@@ -1074,7 +1071,6 @@ class CourseReportBuilder:
         return [p]
 
     def build_algorithm_blocks(self, block):
-        """算法题注 + 2x1 三线式算法框（五号 10.5pt + 每框重启 1: 自动行号）。"""
         out = []
         out.append(self.build_caption_p(
             '算法', '代码', block['_chap'], block['_seq'],
@@ -1110,7 +1106,6 @@ class CourseReportBuilder:
         grid.append(mk('gridCol', {'w': str(tbl_w)}))
         tbl.append(grid)
 
-        # Row 0: 算法英文/中文标题行
         tr0 = mk('tr')
         trPr0 = mk('trPr')
         trPr0.append(mk('cantSplit'))
@@ -1139,7 +1134,6 @@ class CourseReportBuilder:
         tr0.append(tc0)
         tbl.append(tr0)
 
-        # Row 1: INPUT / OUTPUT + 自动编号伪代码行（五号 10.5pt）
         tr1 = mk('tr')
         trPr1 = mk('trPr')
         trPr1.append(mk('cantSplit'))
@@ -1243,7 +1237,6 @@ class CourseReportBuilder:
     # ---------------- Section 2（摘要）与 Section 3（目录）构造
     def build_section2_abstract(self, sect2_pr):
         out = []
-        # 中文摘要标题
         p_t = mk('p')
         pPr = mk('pPr')
         pPr.append(mk('pageBreakBefore'))
@@ -1255,20 +1248,17 @@ class CourseReportBuilder:
         add_run(p_t, '摘    要', rPr_t)
         out.append(p_t)
 
-        # 中文摘要正文（支持单字符串或多段列表）
         abs_zh = self.cfg.get('abstract_zh', '')
         zh_paras = abs_zh if isinstance(abs_zh, list) else [p for p in str(abs_zh).split('\n') if p.strip()]
         for txt in zh_paras:
             out.append(self.build_body_p(txt))
 
-        # 摘要与关键词间空行
         p_sp = mk('p')
         pPr_sp = mk('pPr')
         pPr_sp.append(mk('spacing', {'line': '400', 'lineRule': 'exact'}))
         p_sp.append(pPr_sp)
         out.append(p_sp)
 
-        # 中文关键词（无缩进，固定值 20 磅）
         kw_zh = self.cfg.get('keywords_zh') or []
         kw_zh_str = '；'.join(kw_zh) if isinstance(kw_zh, list) else str(kw_zh)
         p_kw = mk('p')
@@ -1281,7 +1271,6 @@ class CourseReportBuilder:
         add_run(p_kw, kw_zh_str, make_rPr(east='宋体', ascii_font='Times New Roman', sz=24))
         out.append(p_kw)
 
-        # 英文摘要（FB-002：当 abstract_en 与 keywords_en 均为空时自动跳过，不输出空白英文摘要页）
         abs_en = self.cfg.get('abstract_en', '')
         en_paras = [str(p).strip() for p in abs_en if str(p).strip()] if isinstance(abs_en, list) else [p.strip() for p in str(abs_en).split('\n') if p.strip()]
         kw_en = self.cfg.get('keywords_en') or []
@@ -1308,7 +1297,8 @@ class CourseReportBuilder:
                 pPr.append(mk('jc', {'val': 'both'}))
                 pPr.append(clone_el(rPr_en))
                 p.append(pPr)
-                add_run(p, txt, rPr_en)
+                # FB-006：英文摘要接入行内解析（支持 *italic*、H~2~O、2^{n+1} 等）
+                self.emit_inline(p, txt, east='Times New Roman', ascii_font='Times New Roman', sz=24, hint=None)
                 out.append(p)
 
             out.append(mk('p'))
@@ -1317,12 +1307,11 @@ class CourseReportBuilder:
             pPr_ekw = mk('pPr')
             pPr_ekw.append(mk('spacing', {'line': '360', 'lineRule': 'auto'}))
             pPr_ekw.append(mk('jc', {'val': 'both'}))
-            pPr_ekw.append(pPr_ekw)
+            p_ekw.append(pPr_ekw)
             add_run(p_ekw, 'Keywords:', make_rPr(east='Times New Roman', ascii_font='Times New Roman', sz=24, bold=True, hint=None))
             add_run(p_ekw, ' ' + kw_en_str, rPr_en)
             out.append(p_ekw)
 
-        # 第 2 节分节段
         p_s2 = mk('p')
         pPr_s2 = mk('pPr')
         pPr_s2.append(clone_el(sect2_pr))
@@ -1367,7 +1356,6 @@ class CourseReportBuilder:
             pPr.append(clone_el(toc_rPr))
             p.append(pPr)
 
-            # 第一条前开启外层 TOC 域
             if idx == 0:
                 r1 = mk('r')
                 r1.append(mk('fldChar', {'fldCharType': 'begin'}))
@@ -1381,7 +1369,6 @@ class CourseReportBuilder:
                 r3.append(mk('fldChar', {'fldCharType': 'separate'}))
                 p.append(r3)
 
-            # 内层 HYPERLINK 域（点击跳转至对应标题 _Toc 书签）
             r_hb = mk('r')
             r_hb.append(mk('fldChar', {'fldCharType': 'begin'}))
             p.append(r_hb)
@@ -1413,7 +1400,6 @@ class CourseReportBuilder:
             p.append(r_he)
             out.append(p)
 
-        # 关闭外层 TOC 域 + 承载第 3 节分节符
         p_end = mk('p')
         pPr_end = mk('pPr')
         pPr_end.append(clone_el(sect3_pr))
@@ -1425,13 +1411,12 @@ class CourseReportBuilder:
         out.append(p_end)
         return out
 
-    # ---------------- 构造 word/endnotes.xml（标准五号宋体悬挂缩进、无分隔横线）
+    # ---------------- 构造 word/endnotes.xml
     def build_endnotes_xml(self, orig_raw):
         root = load_xml(orig_raw)
         for ch in list(root):
             root.remove(ch)
 
-        # 空分隔线（separator=-1, continuationSeparator=0，避免与 1..N 文献 ID 冲突）
         for etype, eid in (('separator', '-1'), ('continuationSeparator', '0')):
             en = mk('endnote', {'type': etype, 'id': eid})
             en.append(mk('p'))
@@ -1466,7 +1451,6 @@ class CourseReportBuilder:
             en.append(p)
             root.append(en)
 
-        # 检查 references 中未被正文引用的文献
         uncited = [k for k in self.ref_catalog if k not in self.cited_info]
         if uncited:
             self.warnings.append('以下文献在 JSON 中定义但正文未引用，未写入尾注：%s' % ', '.join(uncited))
@@ -1511,10 +1495,8 @@ class CourseReportBuilder:
         name_em = self._text_em_width(name_text)
         target_sid_pt = float(explicit_sid_pt) if explicit_sid_pt is not None else None
 
-        # 未显式指定字号时，若学号按默认 14pt 超出单行可用宽度，自动适配字号与适度列宽
         avail = new_w2 - 240
         if target_sid_pt is None and sid_em * 280 > avail:
-            # 若未显式锁定列宽，优先在安全上限（8.9 cm ≈ 5046 dxa）内兼顾扩列与温和降字号，力争单行排下、不挂行尾标点
             if explicit_col_cm is None:
                 chosen = None
                 for cand_pt in (12.0, 11.0, 10.5, 10.0):
@@ -1535,13 +1517,11 @@ class CourseReportBuilder:
                 else:
                     target_sid_pt = 10.0
 
-        # 多人姓名同样在未锁列宽时适度防折行
         if explicit_col_cm is None and name_em * 280 > (new_w2 - 240):
             need_name_w = int(name_em * 280 + 280)
             if need_name_w <= 5046:
                 new_w2 = max(new_w2, need_name_w)
 
-        # 应用新列宽并按宽度差左移 tblpX 保持水平居中
         if new_w2 != orig_w2:
             cols[1].set(q('w'), str(new_w2))
             for tr in cover_tbl.findall(q('tr')):
@@ -1555,7 +1535,6 @@ class CourseReportBuilder:
                 new_x = max(1440, orig_x - int(round(delta / 2.0)))
                 tblp.set(q('tblpX'), str(new_x))
 
-        # 应用学号行（第 2 行，含“学号”标签）字号
         if target_sid_pt is not None:
             sz_hp = str(int(round(target_sid_pt * 2)))
             for tr in cover_tbl.findall(q('tr')):
@@ -1593,7 +1572,6 @@ class CourseReportBuilder:
     def build(self, out_path: Path):
         with zipfile.ZipFile(self.template_path, 'r') as zin:
             names = zin.namelist()
-            # 1. 解析样式内置名，并固化 toc 1/2/3 的 1.5 倍行距与小四 12pt（确保 Word 更新目录后不丢失）
             st_raw = zin.read('word/styles.xml')
             st_root = load_xml(st_raw)
             for st in st_root.findall(q('style')):
@@ -1618,7 +1596,6 @@ class CourseReportBuilder:
                         pPr.append(sp)
                     sp.set(q('line'), '360')
                     sp.set(q('lineRule'), 'auto')
-                    # 按 ECMA-376 重排 pPr 子元素
                     order_map = {q(t): i for i, t in enumerate(PPR_ORDER)}
                     pPr[:] = sorted(list(pPr), key=lambda el: order_map.get(el.tag, 999))
                     rPr = st.find(q('rPr'))
@@ -1642,17 +1619,14 @@ class CourseReportBuilder:
                     r_order = {q(t): i for i, t in enumerate(RPR_ORDER)}
                     rPr[:] = sorted(list(rPr), key=lambda el: r_order.get(el.tag, 999))
 
-            # 2. 解析现有 document.xml.rels 最大 rId
             rels_raw = zin.read('word/_rels/document.xml.rels')
             rels_root = load_xml(rels_raw)
             rid_nums = [int(m.group(1)) for rel in rels_root
                         for m in [re.match(r'^rId(\d+)$', rel.get('Id', ''))] if m]
             self.next_rid_num = max(rid_nums, default=50) + 1
 
-            # 3. 初始化 numbering.xml
             self.init_numbering(zin.read('word/numbering.xml'))
 
-            # 4. 读取原模板 document.xml，提取封面全部元素与 5 个 sectPr
             doc_raw = zin.read('word/document.xml')
             doc_root = load_xml(doc_raw)
             body = doc_root.find(q('body'))
@@ -1664,11 +1638,9 @@ class CourseReportBuilder:
             sect4_pr = clone_el(orig_sects[3])
             sect5_pr = clone_el(orig_sects[4])
 
-            # 确保第 4 节 sectPr 有 decimal 尾注编号
             en_pr = sect4_pr.find(q('endnotePr'))
             if en_pr is None:
                 en_pr = mk('endnotePr')
-                # 插在 headerReference / footerReference 之后
                 ins_idx = 0
                 for idx, ch in enumerate(sect4_pr):
                     if ch.tag in (q('headerReference'), q('footerReference')):
@@ -1677,14 +1649,12 @@ class CourseReportBuilder:
             if en_pr.find(q('numFmt')) is None:
                 en_pr.append(mk('numFmt', {'val': 'decimal'}))
 
-            # 保留封面区（至第 1 个承载 sectPr 的元素为止）
             cover_elements = []
             for el in list(body):
                 cover_elements.append(el)
                 if el.find(q('pPr') + '/' + q('sectPr')) is not None:
                     break
 
-            # 填充封面 7 个占位符（原位跨 run 替换，不碰表格结构）
             cover_cfg = self.cfg.get('cover') or {}
             for el in cover_elements:
                 for p in ([el] if el.tag == q('p') else list(el.iter(q('p')))):
@@ -1693,39 +1663,44 @@ class CourseReportBuilder:
                         if val is not None and str(val) != '':
                             replace_across_runs(p, ph, str(val))
 
-            # FB-004：多人小组封面长学号/多姓名自适应（支持显式 student_id_pt / table_value_col_cm 或超长自动适配）
             self._adjust_cover_info_table(cover_elements, cover_cfg)
 
-            # 可选替换封面校徽图片
+            # 可选替换封面校徽图片（显式存在性检查 + 扫描全部封面元素）
             logo_raw_path = cover_cfg.get('logo_path')
             if logo_raw_path:
                 lp = self.resolve_path(logo_raw_path)
-                if lp.exists():
-                    img_bytes, ext, _, _ = read_image_bytes_and_size(lp)
-                    self.media_counter += 1
-                    media_rel = 'media/cover_logo_%d.%s' % (self.media_counter, ext)
-                    self.new_media['word/' + media_rel] = img_bytes
-                    self.extra_extensions.add(ext)
-                    rid = self.alloc_rid()
-                    self.new_rels.append((
-                        rid,
-                        'http://schemas.openxmlformats.org/officeDocument/2006/relationships/image',
-                        media_rel,
-                    ))
-                    for blip in cover_elements[0].iter(q('blip', A)):
+                if not lp.is_file():
+                    raise FileNotFoundError('封面校徽图片不存在：%s' % lp)
+                img_bytes, ext, _, _ = read_image_bytes_and_size(lp)
+                self.media_counter += 1
+                media_rel = 'media/cover_logo_%d.%s' % (self.media_counter, ext)
+                self.new_media['word/' + media_rel] = img_bytes
+                self.extra_extensions.add(ext)
+                rid = self.alloc_rid()
+                self.new_rels.append((
+                    rid,
+                    'http://schemas.openxmlformats.org/officeDocument/2006/relationships/image',
+                    media_rel,
+                ))
+                replaced_logo = False
+                for cel in cover_elements:
+                    for blip in cel.iter(q('blip', A)):
                         blip.set(q('embed', R), rid)
+                        replaced_logo = True
+                        break
+                    if replaced_logo:
+                        break
+                if not replaced_logo:
+                    self.warnings.append('封面中未找到可替换的图片节点（a:blip），已跳过 logo_path 替换')
 
-            # Pass 1 预建编号与书签索引
             self.pass1_index()
 
-            # Pass 2 组装新的 body（FB-002：按开关动态组装 2/3/4/5 节）
             new_body_children = list(cover_elements)
             if self.include_abstract:
                 new_body_children.extend(self.build_section2_abstract(sect2_pr))
             if self.include_toc:
                 new_body_children.extend(self.build_section3_toc(sect3_pr))
 
-            # 正文各章（先渲染正文，以便确认是否实际引用了尾注）
             chapter_blocks = []
             for ch in self.cfg.get('chapters') or []:
                 chapter_blocks.append(self.build_heading(1, ch['_disp_title'], ch['_toc_bm'], numbered=True, ref_bm=ch.get('_ref_bm')))
@@ -1738,8 +1713,7 @@ class CourseReportBuilder:
                         chapter_blocks.extend(self.build_blocks(sub.get('blocks')))
             new_body_children.extend(chapter_blocks)
 
-            # 若正文实际引用了尾注，自动确保输出参考文献与承载 sectEnd 的末节
-            emit_refs = self.include_references or bool(self.cited_order)
+            emit_refs = self.emit_refs or bool(self.cited_order)
             ack_list = self.cfg.get('acknowledgement') or []
             if emit_refs or ack_list:
                 if emit_refs:
@@ -1751,7 +1725,6 @@ class CourseReportBuilder:
                 p_s4.append(pPr_s4)
                 new_body_children.append(p_s4)
 
-                # 末节（可选致谢，否则留空段承载 sectEnd 尾注）+ 最终 sectPr
                 if ack_list:
                     pg_mar = sect5_pr.find(q('pgMar'))
                     if pg_mar is not None:
@@ -1766,7 +1739,6 @@ class CourseReportBuilder:
                     new_body_children.append(mk('p'))
                 new_body_children.append(sect5_pr)
             else:
-                # 精简无尾注模式（如 2 节封面+正文 或 3 节封面+摘要+正文）：正文节直接作为 body 末尾 sectPr
                 new_body_children.append(sect4_pr)
 
             for el in list(body):
@@ -1774,7 +1746,6 @@ class CourseReportBuilder:
             for el in new_body_children:
                 body.append(el)
 
-            # 5. 更新各个 XML 部件
             replace = {}
             drop = {n for n in names if re.match(r'word/comments.*\.xml$', n) or n == 'word/people.xml'}
 
@@ -1783,7 +1754,6 @@ class CourseReportBuilder:
             replace['word/numbering.xml'] = serialize_xml(self.num_root, zin.read('word/numbering.xml'))
             replace['word/endnotes.xml'] = self.build_endnotes_xml(zin.read('word/endnotes.xml'))
 
-            # 页眉 & 目录页脚
             course_name = str(self.cfg.get('course') or HDR_PLACEHOLDER)
             for hn in [x for x in names if re.match(r'word/(header|footer)\d*\.xml$', x)]:
                 raw_h = zin.read(hn)
@@ -1808,7 +1778,6 @@ class CourseReportBuilder:
                                 rf.set(q('eastAsia'), '宋体')
                 replace[hn] = serialize_xml(hroot, raw_h)
 
-            # settings.xml：确保 updateFields=true 且 endnotePr separator id=-1/0 + pos=sectEnd
             st_raw = zin.read('word/settings.xml')
             sroot = load_xml(st_raw)
             en_s = sroot.find(q('endnotePr'))
@@ -1827,7 +1796,6 @@ class CourseReportBuilder:
                 sroot.insert(ins_pos, uf)
             replace['word/settings.xml'] = serialize_xml(sroot, st_raw)
 
-            # document.xml.rels：删批注与 people 关系，追加新增图片关系
             for rel in list(rels_root):
                 tgt = rel.get('Target') or ''
                 if 'comments' in tgt or 'people.xml' in tgt:
@@ -1841,7 +1809,6 @@ class CourseReportBuilder:
                 rels_root.append(el)
             replace['word/_rels/document.xml.rels'] = serialize_xml(rels_root, rels_raw)
 
-            # [Content_Types].xml：删批注 Override，补缺省图片扩展名
             ct_raw = zin.read('[Content_Types].xml')
             ct_root = load_xml(ct_raw)
             ct_ns = ct_root.tag.split('}')[0] + '}' if '}' in ct_root.tag else ''
@@ -1861,7 +1828,6 @@ class CourseReportBuilder:
                     ct_root.insert(0, el)
             replace['[Content_Types].xml'] = serialize_xml(ct_root, ct_raw)
 
-            # 清理 docProps/core.xml & app.xml（去除模板历史作者与 WPS 工具标识）
             if 'docProps/core.xml' in names:
                 c_raw = zin.read('docProps/core.xml')
                 c_root = load_xml(c_raw)
@@ -1876,14 +1842,10 @@ class CourseReportBuilder:
                         el.text = str(cover_cfg.get('title') or '')
                 replace['docProps/core.xml'] = serialize_xml(c_root, c_raw)
             if 'docProps/app.xml' in names:
-                a_raw = zin.read('docProps/app.xml')
-                a_root = load_xml(a_raw)
-                for el in a_root:
-                    if el.tag.split('}')[-1] == 'Application':
-                        el.text = 'Microsoft Office Word'
-                replace['docProps/app.xml'] = serialize_xml(a_root, a_raw)
+                replace['docProps/app.xml'], _ = clean_app_xml(zin.read('docProps/app.xml'))
+            if 'docProps/custom.xml' in names:
+                replace['docProps/custom.xml'], _ = clean_custom_xml(zin.read('docProps/custom.xml'))
 
-            # 写出最终 .docx
             out_path.parent.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(out_path, 'w', zipfile.ZIP_DEFLATED) as zout:
                 for item in zin.infolist():
@@ -1913,7 +1875,7 @@ def main():
         sys.stdout.reconfigure(encoding='utf-8')
     except Exception:
         pass
-    parser = argparse.ArgumentParser(description='从 JSON 构建原生 OOXML 课程报告 .docx')
+    parser = argparse.ArgumentParser(description='从 JSON 构建原生 OOXML 课程报告 .docx（v2.0 标准预设）')
     parser.add_argument('config', help='JSON 内容配置文件路径')
     parser.add_argument('--template', default=str(DEFAULT_TEMPLATE), help='源模板 .docx 路径')
     parser.add_argument('--out', required=True, help='输出 .docx 路径')
@@ -1936,9 +1898,9 @@ def main():
         print('  [WARN] %s' % w)
     print('\n下一步建议：')
     print('  1. 刷新真实目录页码与全部域（Windows 本机已装 Word）：')
-    print('     powershell -ExecutionPolicy Bypass -File scripts/render_check.ps1 -Path "%s" -UpdateFields' % out_path)
-    print('  2. XML 格式与反水印自检：')
-    print('     python scripts/check_report.py "%s"' % out_path)
+    print('     powershell -ExecutionPolicy Bypass -File core/word_com_check.ps1 -Path "%s" -Mode standard -UpdateFields' % out_path)
+    print('  2. XML 格式、反水印与文风自检：')
+    print('     python presets/standard-academic-docx/scripts/check_report.py "%s"' % out_path)
 
 
 if __name__ == '__main__':
